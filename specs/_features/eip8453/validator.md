@@ -7,8 +7,19 @@
 - [Introduction](#introduction)
 - [Constants](#constants)
   - [Misc](#misc)
+- [Configs](#configs)
+  - [Time parameters](#time-parameters)
 - [Containers](#containers)
+  - [New containers](#new-containers)
+    - [`HeadVoteAggregateAndProof`](#headvoteaggregateandproof)
+    - [`SignedHeadVoteAggregateAndProof`](#signedheadvoteaggregateandproof)
 - [Helpers](#helpers)
+  - [Modified `get_attestation_due_ms`](#modified-get_attestation_due_ms)
+  - [Modified `get_aggregation_cutoff_ms`](#modified-get_aggregation_cutoff_ms)
+  - [Modified `get_aggregate_due_ms`](#modified-get_aggregate_due_ms)
+  - [New `get_head_vote_aggregation_cutoff_ms`](#new-get_head_vote_aggregation_cutoff_ms)
+  - [New `get_head_vote_aggregate_due_ms`](#new-get_head_vote_aggregate_due_ms)
+  - [New `compute_network_aggregate_slot`](#new-compute_network_aggregate_slot)
   - [New `FinalitySigningRecord`](#new-finalitysigningrecord)
 - [Validator assignments](#validator-assignments)
   - [Attestation committees](#attestation-committees)
@@ -42,6 +53,8 @@
       - [FG attestations](#fg-attestations)
       - [Aggregation bits](#aggregation-bits)
     - [Broadcast aggregate](#broadcast-aggregate)
+      - [Head votes](#head-votes-2)
+      - [FG attestations](#fg-attestations-1)
 - [Protection best practices](#protection-best-practices)
 
 <!-- mdformat-toc end -->
@@ -72,15 +85,141 @@ head votes for the available chain (AC) and attestations for the finality gadget
 an active validator casts its FG attestation in that committee's slot in every
 round. In every slot, a head vote committee casts head votes.
 
-*TODO*: Specify the fork-choice interfaces and duty deadlines referenced below.
+The duties of a slot are due at these times into the slot, in order. The
+fork-choice interfaces they use are defined in the
+[fork choice](./fork-choice.md).
+
+| Due                                        | Duty                                             |
+| ------------------------------------------ | ------------------------------------------------ |
+| The start of the slot                      | Block proposal, on the head of `get_ac_proposal` |
+| `get_head_vote_due_ms()`                   | Head votes, for the head of `get_ac_vote_head`   |
+| `get_attestation_due_ms()`                 | FG attestations, on the source of `get_ac_frame` |
+| `get_head_vote_aggregate_due_ms(position)` | Head vote aggregates                             |
+| `get_payload_attestation_due_ms()`         | Payload attestations                             |
+| `get_aggregate_due_ms(position)`           | Aggregates of FG attestations                    |
+
+## Configs
+
+### Time parameters
+
+| Name                               | Value          | Duration                  |
+| ---------------------------------- | -------------- | ------------------------- |
+| `HEAD_VOTE_AGGREGATION_CUTOFF_BPS` | `Uint64(4000)` | 40% of `SLOT_DURATION_MS` |
+| `HEAD_VOTE_AGGREGATE_DUE_BPS`      | `Uint64(6000)` | 60% of `SLOT_DURATION_MS` |
+| `AGGREGATION_CUTOFF_BPS_EIP8453`   | `Uint64(6000)` | 60% of `SLOT_DURATION_MS` |
+| `AGGREGATE_DUE_BPS_EIP8453`        | `Uint64(8000)` | 80% of `SLOT_DURATION_MS` |
+
+*Note*: The aggregators of a committee are staggered by `AGGREGATOR_DELAY_BPS`,
+as in PQ. Head votes are due where PQ attestations were, so head vote
+aggregation keeps the PQ timings. FG attestations are due later in the slot, and
+so are their aggregates.
 
 ## Containers
 
-*TODO*: Specify the containers that carry an aggregate and the proof of its
-signatures on the wire. `AggregateAndProof` and `SignedAggregateAndProof` are
-deprecated.
+*Note*: An aggregate of FG attestations is carried by the `AggregateAndProof`
+and `SignedAggregateAndProof` of [PQ](../pq/validator.md#containers). Its
+`aggregate` is the EIP8453 `Attestation` of one attestation committee, and its
+`proof` proves the statement of that committee.
+
+### New containers
+
+#### `HeadVoteAggregateAndProof`
+
+```python
+class HeadVoteAggregateAndProof(Container):
+    aggregator_index: ValidatorIndex
+    aggregate: HeadVote
+    proof: AttestationProof
+```
+
+#### `SignedHeadVoteAggregateAndProof`
+
+```python
+class SignedHeadVoteAggregateAndProof(Container):
+    message: HeadVoteAggregateAndProof
+    signature: XMSSSignature
+```
 
 ## Helpers
+
+### Modified `get_attestation_due_ms`
+
+*Note*: FG attestations are due at the support cutoff. `on_tick` then updates
+the confirmation and the locks from the head votes of the previous slot, which
+the FG source of the slot is read from.
+
+```python
+def get_attestation_due_ms() -> Uint64:
+    # [Modified in EIP8453]
+    return get_support_cutoff_ms()
+```
+
+### Modified `get_aggregation_cutoff_ms`
+
+```python
+def get_aggregation_cutoff_ms(position: Uint64) -> Uint64:
+    """
+    Return how many milliseconds into the slot the aggregator at ``position``
+    in its aggregation committee stops collecting attestations.
+    """
+    delay_ms = position * get_slot_component_duration_ms(AGGREGATOR_DELAY_BPS)
+    # [Modified in EIP8453]
+    return get_slot_component_duration_ms(AGGREGATION_CUTOFF_BPS_EIP8453) + delay_ms
+```
+
+### Modified `get_aggregate_due_ms`
+
+```python
+def get_aggregate_due_ms(position: Uint64) -> Uint64:
+    """
+    Return how many milliseconds into the slot the aggregator at ``position``
+    in its aggregation committee broadcasts its aggregate.
+    """
+    delay_ms = position * get_slot_component_duration_ms(AGGREGATOR_DELAY_BPS)
+    # [Modified in EIP8453]
+    return get_slot_component_duration_ms(AGGREGATE_DUE_BPS_EIP8453) + delay_ms
+```
+
+### New `get_head_vote_aggregation_cutoff_ms`
+
+```python
+def get_head_vote_aggregation_cutoff_ms(position: Uint64) -> Uint64:
+    """
+    Return how many milliseconds into the slot the aggregator at ``position``
+    in the head vote aggregation committee stops collecting head votes.
+    """
+    delay_ms = position * get_slot_component_duration_ms(AGGREGATOR_DELAY_BPS)
+    return get_slot_component_duration_ms(HEAD_VOTE_AGGREGATION_CUTOFF_BPS) + delay_ms
+```
+
+### New `get_head_vote_aggregate_due_ms`
+
+```python
+def get_head_vote_aggregate_due_ms(position: Uint64) -> Uint64:
+    """
+    Return how many milliseconds into the slot the aggregator at ``position``
+    in the head vote aggregation committee broadcasts its aggregate.
+    """
+    delay_ms = position * get_slot_component_duration_ms(AGGREGATOR_DELAY_BPS)
+    return get_slot_component_duration_ms(HEAD_VOTE_AGGREGATE_DUE_BPS) + delay_ms
+```
+
+### New `compute_network_aggregate_slot`
+
+*Note*: FG attestations carry no slot. An aggregate on the wire is of one
+attestation committee, whose slot in the round of the aggregate is the slot of
+its aggregators' duty.
+
+```python
+def compute_network_aggregate_slot(aggregate: Attestation) -> Slot:
+    """
+    Return the slot in which the attestation committee of ``aggregate``
+    attests in its round.
+    """
+    committee_indices = get_committee_indices(aggregate.committee_bits)
+    assert len(committee_indices) == 1
+    return compute_attestation_committee_slot(aggregate.round, committee_indices[0])
+```
 
 ### New `FinalitySigningRecord`
 
@@ -89,7 +228,9 @@ record is maintained for each validator key, independently of whether its
 attestations are included on chain.
 
 Height votes are deduplicated using the target and timeout roots, as in the
-[verified-consensus validator client](https://github.com/ethlabs-org/verified-consensus/commit/1b251cbe89f0e0187c25f50ef30a4f914a2ade6a).
+[verified-consensus validator client](https://github.com/ethlabs-org/verified-consensus/commit/1b251cbe89f0e0187c25f50ef30a4f914a2ade6a),
+except that a vote the chain does not hold is cast again, see
+[Height pair](#height-pair).
 
 ```python
 @dataclass
@@ -149,27 +290,59 @@ tickets, regardless of the number it wins.
 
 ### Lookahead
 
-A validator can evaluate its own openings in advance for a given pair of
-snapshots and snapshot boundary index. A validator's attestation committee index
-is fixed by its validator index, and the chain state determines whether it is
-active.
+A validator's attestation committee index is fixed by its validator index, and
+its slot in each round by `compute_attestation_committee_slot`. Its FG duties
+are therefore known for every future round in which it is active, and have no
+dependent root. The chain state determines whether it is active.
 
-*TODO*: Specify assignment lookahead and the dependent root in the PQ
-fork-choice and networking specifications.
+The aggregation committees of an epoch, for attestations and for head votes, are
+in `aggregation_committee_window` from the start of the epoch
+`MIN_SEED_LOOKAHEAD` epochs before it, like the proposer lookahead and the
+payload timeliness committees. At the start of each epoch, a validator reads its
+aggregation duties of the next epoch with `get_aggregation_committee` and
+`get_head_vote_aggregation_committee`. Their dependent root is
+`get_shuffling_dependent_root(store, head_root, epoch)`.
+
+Head vote duties have no lookahead. A validator learns in the slot itself, from
+the post-state of the head it votes for, whether its opening wins tickets. It
+can evaluate its own openings in advance for a given pair of snapshots and
+snapshot boundary index.
 
 ## Beacon chain responsibilities
 
 All validator responsibilities remain unchanged other than those noted below.
 
+A validator serves the duties below only while its node is joined, see
+[`is_joined`](./fork-choice/local-store.md#new-is_joined). On a node that is not
+joined, a validator makes no proposal and sends no payload attestation, and
+`get_ac_vote_head` and `get_ac_frame` return `None`, so that it casts no head
+vote and no FG attestation and aggregates no head votes. Its signing records are
+kept across the restart, see
+[Protection best practices](#protection-best-practices).
+
 ### Block and sidecar proposal
 
 #### Preparing for a `BeaconBlock`
 
-Let `parent` be the block returned by the AC proposal procedure, together with
-its previous slot head-vote view.
+At the start of its slot, the proposer of a joined node calls
+[`get_ac_proposal(store)`](./fork-choice.md#new-get_ac_proposal), which returns
+the head to build on with the head vote declarations and support bits of the
+previous slot. Let `head` be that node. It replaces `get_head(store)` in the
+inherited instructions. Proposer re-orgs do not apply, and `get_proposer_head`
+is deprecated.
 
-*TODO*: Specify the PQ proposal helper, including full or empty execution
-payload selection.
+Let `state` be the post-state of `head.root`, read with `get_block_state` and
+advanced to the slot of the proposal with `process_slots`.
+
+The proposer builds on the full payload of `head` if
+`should_build_on_full(store, head, state.slot)` returns `True`, and on its empty
+payload otherwise. `head` is never pending, since `get_ac_proposal` returns a
+pending head as empty. The parent block hash of the bid and the payload
+preparation below both follow this choice.
+
+*Note*: The head depends on the head votes of the previous slot that the
+proposer has received by the start of its slot, so it is not known earlier. A
+proposer MAY prepare payloads on the heads it expects.
 
 ##### Modified `prepare_execution_payload`
 
@@ -239,8 +412,11 @@ to the declarations and support bits returned by
 [`get_ac_proposal`](./fork-choice.md#new-get_ac_proposal). The vote slot is
 `block.slot - 1`.
 
-Independently select up to `MAX_HEAD_VOTES` signed aggregates that satisfy
-[`process_head_vote`](./beacon-chain.md#new-process_head_vote). Include votes
+Independently select up to `MAX_HEAD_VOTES` aggregates that satisfy
+[`process_head_vote`](./beacon-chain.md#new-process_head_vote). They come from
+the `head_vote_aggregate` [topic](./p2p-interface.md#new-head_vote_aggregate),
+or the proposer builds them from the head votes it holds, with
+`get_aggregate_head_vote` and `get_aggregate_head_vote_stark`. Include votes
 that add uncredited voters for the canonical block of their slot. The duty slot
 must be in the entering state's current or previous dynasty and in the current
 or previous epoch for payment accounting. Under fast finality, the dynasty rule
@@ -265,7 +441,55 @@ conditions in
 [`process_attestation`](./beacon-chain.md#modified-process_attestation),
 including its round and committee encoding. Attestations with the same data
 signed in different rounds are in different aggregates, since an aggregate holds
-the signatures of one round. `compute_on_chain_aggregate` is deprecated.
+the signatures of one round.
+
+The proposer takes aggregates from the `attestation_aggregate`
+[topic](./p2p-interface.md#new-attestation_aggregate), at most one for each
+attestation committee, data and round. It combines those with the same data,
+round and epoch into one aggregate with `compute_on_chain_aggregate`. It MAY
+also aggregate attestations that it holds itself, with
+`get_aggregate_attestation` and `get_aggregate_stark`.
+
+```python
+def compute_on_chain_aggregate(network_aggregates: Sequence[Attestation]) -> Attestation:
+    """
+    Combine network aggregates of distinct attestation committees that have the
+    same data, round and epoch.
+    """
+    aggregates = sorted(
+        network_aggregates, key=lambda a: get_committee_indices(a.committee_bits)[0]
+    )
+
+    data = aggregates[0].data
+    # [New in EIP8453]
+    round = aggregates[0].round
+    # [New in EIP8453]
+    epoch = aggregates[0].epoch
+    aggregation_bits = AggregationBits()
+    # [Modified in EIP8453]
+    committee_bits = AttestationCommitteeBits()
+    for aggregate in aggregates:
+        assert aggregate.data == data
+        assert aggregate.round == round
+        assert aggregate.epoch == epoch
+        committee_index = get_committee_indices(aggregate.committee_bits)[0]
+        assert not committee_bits[committee_index]
+        committee_bits[committee_index] = Boolean(True)
+        for bit in aggregate.aggregation_bits:
+            aggregation_bits.append(bit)
+    # [New in EIP8453]
+    assert len(aggregation_bits) <= MAX_VALIDATORS_PER_AGGREGATE
+
+    return Attestation(
+        aggregation_bits=aggregation_bits,
+        data=data,
+        committee_bits=committee_bits,
+        # [New in EIP8453]
+        round=round,
+        # [New in EIP8453]
+        epoch=epoch,
+    )
+```
 
 A proposer should prefer aggregates that add target, progress or
 pending-finality participation.
@@ -277,6 +501,13 @@ pending or its inclusion window is open. A vote included before its first
 assigned opportunity can be included again once it becomes payable. Check the
 duties against the state at the proposed inclusion slot.
 
+A node keeps an aggregate in its pool for as long as a chain it holds could
+still include it, also after a block has included it, and keeps the pool across
+restarts. The proof of a block cannot be split into the proofs of its
+aggregates, so an aggregate that a node dropped when a block included it cannot
+be included again if that block leaves the chain. Its attesters then cast their
+votes again only in their next round, see [Height pair](#height-pair).
+
 ##### Attester slashings
 
 Set `block.body.attester_slashings` to valid attester slashing evidence, up to
@@ -287,11 +518,17 @@ position in block processing.
 
 ##### Proof
 
-The proposer sets `body.proof` to `stark_merge_proofs(proofs)`, where `proofs`
-holds the proofs of the aggregates behind `body.attestations`, ordered as the
-attestations are and, within each, by committee index, followed by the proofs of
-the aggregates behind `body.head_votes`, ordered as the head votes are. The
-merged proof then proves the statements that `process_stark` checks.
+The proposer sets `body.proof` to `stark_merge_proofs(proofs, statements)`,
+where `proofs` holds the proofs of the aggregates behind `body.attestations`,
+ordered as the attestations are and, within each, by committee index, followed
+by the proofs of the aggregates behind `body.head_votes`, ordered as the head
+votes are. `statements` holds the statements that each of them proves, from
+`get_attestation_statements` and `get_head_vote_statement`. The merged proof
+then proves the statements that `process_stark` checks.
+
+*Note*: A proof is of a set of claims, so a proposer can merge the proofs as
+they arrive and merge the result again, rather than all of them at the start of
+its slot.
 
 ### Head voting
 
@@ -361,11 +598,13 @@ The validator broadcasts `head_vote_message` on the global `head_vote`
 ### Attesting
 
 A validator attempts to create an FG attestation in the slot of its attestation
-committee using the rules below. It sends no new attestation if there is no FG
-source or if its signing history suppresses the vote.
+committee, `get_attestation_due_ms()` milliseconds into the slot, using the
+rules below. It sends no new attestation if there is no FG source or if its
+signing history suppresses the vote.
 
-*TODO*: Specify the FG attestation deadline and source observation for each
-assigned slot and staggered committee schedule.
+A validator that has no FG source at that time MAY attest later, until the next
+slot of its committee starts. Its attestation is then signed at the leaf of the
+same round, and can still be included in a later block.
 
 #### Attestation data
 
@@ -376,6 +615,8 @@ support cutoff. If `source` is `None`, the validator does not attest.
 Let `source_state` be the state after processing `source`:
 
 - Let `target` be a copy of `source_state.target_checkpoint`.
+- Let `recorded` be `source_state.progress_participation[validator_index]`,
+  whether the chain of `source` holds a vote of the validator for that target.
 
 If `target.root == Root()` because `source` advanced the height, set
 `target.root = source.root`.
@@ -428,11 +669,22 @@ checkpoint are below the height of `target`.
 
 ##### Height pair
 
-The validator selects the height pair using `get_height_vote`:
+The validator selects the height pair using `get_height_vote`. It casts a vote
+once, and casts it again in a later round only while the chain of the source
+does not hold it.
+
+*Note*: A vote is lost when the block that carried it leaves the chain and no
+node kept its aggregate. The chain then counts the validator as absent for that
+target, although its record holds the vote. Attestations with the same height
+pair are not slashable, and the repeated one is signed at the leaf of its own
+round. Casting a vote again is provisional. It departs from the
+verified-consensus validator client, which casts each vote once.
 
 ```python
 def get_height_vote(
-    record: FinalitySigningRecord, target: HeightCheckpoint
+    record: FinalitySigningRecord,
+    target: HeightCheckpoint,
+    recorded: bool,
 ) -> tuple[HeightCheckpoint, bool] | None:
     height, root = target.height, target.root
     if height == 0 or root == Root():
@@ -441,28 +693,33 @@ def get_height_vote(
     if lock is not None and lock != root:
         return None
     previous_target = record.targets.get(height)
-    if previous_target is not None and previous_target == root:
-        return None
-    if root in record.timeouts.get(height, set()):
-        return None
-    return target.copy(), previous_target is not None
+    # A vote that the chain of the source holds is not cast again
+    if recorded:
+        if previous_target is not None and previous_target == root:
+            return None
+        if root in record.timeouts.get(height, set()):
+            return None
+    return target.copy(), previous_target is not None and previous_target != root
 ```
 
 ##### Construct data
 
 Set `attestation_data` to
-`get_finality_attestation_data(record, target, entry_state)`. If it returns
-`None`, the validator sends no new attestation.
+`get_finality_attestation_data(record, target, entry_state, recorded)`. If it
+returns `None`, the validator sends no new attestation.
 
 *Note*: The duplicate-vote checks suppress the entire attestation, including any
 new finality pair.
 
 ```python
 def get_finality_attestation_data(
-    record: FinalitySigningRecord, target: HeightCheckpoint, entry_state: BeaconState
+    record: FinalitySigningRecord,
+    target: HeightCheckpoint,
+    entry_state: BeaconState,
+    recorded: bool,
 ) -> AttestationData | None:
     assert entry_state.target_checkpoint.height == target.height
-    vote = get_height_vote(record, target)
+    vote = get_height_vote(record, target, recorded)
     if vote is None:
         return None
     target, timeout = vote
@@ -567,19 +824,44 @@ with an `AttestationProof` in place of an aggregate signature.
 #### Aggregation selection
 
 For FG attestations, the aggregators for committee `index` at its scheduled
-`slot` are the validators in `get_aggregation_committee(state, slot, index)`.
+`slot` are the validators in `get_aggregation_committee(state, slot, index)`, as
+`is_aggregator` checks.
 
-*TODO*: Specify aggregator selection for head votes. `get_slot_signature` and
-`is_aggregator` are deprecated.
+For head votes, the aggregators of `slot` are the validators in
+`get_head_vote_aggregation_committee(state, slot)`. An aggregator need not be on
+the head vote committee of the slot.
+
+```python
+def is_head_vote_aggregator(
+    state: BeaconState,
+    slot: Slot,
+    validator_index: ValidatorIndex,
+) -> bool:
+    return validator_index in get_head_vote_aggregation_committee(state, slot)
+```
+
+The aggregators of a committee are staggered in its order. Let `position` be the
+aggregator's index in its aggregation committee.
+
+*Note*: A node proves one aggregate at a time. A validator that aggregates head
+votes and FG attestations in the same slot proves the head votes first.
 
 #### Construct aggregate
 
 ##### Head votes
 
+The aggregator collects the head votes of its slot from the `head_vote` topic
+until `get_head_vote_aggregation_cutoff_ms(position)` milliseconds into the
+slot. It aggregates those that vote for the head its node prepared for the slot,
+`get_ac_vote_head(store)`, with the payload status of that node, and whose
+opening wins tickets on the post-state of that head. If its node prepared no
+head, it does not aggregate.
+
 Construct `aggregate_vote` using `get_aggregate_head_vote` with head vote
-messages for the same slot, block root and payload status. A validator holding
-several seats in the committee contributes one signature and one voter toward
-the builder payment target.
+messages for the same slot, block root and payload status, where `state` is the
+post-state of the head they vote for. A validator holding several seats in the
+committee contributes one signature and one voter toward the builder payment
+target.
 
 ```python
 def get_aggregate_head_vote(state: BeaconState, messages: Sequence[HeadVoteMessage]) -> HeadVote:
@@ -607,8 +889,6 @@ def get_aggregate_head_vote(state: BeaconState, messages: Sequence[HeadVoteMessa
 The aggregator proves the signatures of the messages it aggregates, in the order
 of the aggregate's `credentials`:
 
-*TODO*: Revisit once the proof of head vote signatures is specified.
-
 ```python
 def get_aggregate_head_vote_stark(
     state: BeaconState, aggregate_vote: HeadVote, signatures: Sequence[XMSSSignature]
@@ -618,6 +898,12 @@ def get_aggregate_head_vote_stark(
 ```
 
 ##### FG attestations
+
+The aggregator collects the attestations of its committee from its attestation
+subnet until `get_aggregation_cutoff_ms(position)` milliseconds into the slot.
+Of those signed in the round of the slot, it aggregates the ones with the `data`
+that most of them carry, its own attestation included. On a tie, it takes the
+`data` with the lowest `hash_tree_root(data)`.
 
 Construct `aggregate_attestation` using `get_aggregate_attestation` with
 individual attestations for the same data and round, where `state` is a state
@@ -704,10 +990,104 @@ def get_attestation_aggregation_bits(
 
 #### Broadcast aggregate
 
-The validator broadcasts the aggregate and its proof for block inclusion.
+The aggregator broadcasts its aggregate and its proof for block inclusion at its
+due time, but only if no aggregate that it has received includes all of its
+signers. Otherwise, gossip would ignore it, as it does any aggregate whose
+signers are all in an aggregate already seen. An aggregator signs at most one
+aggregate of head votes for a slot, and one of FG attestations for a round.
 
-*TODO*: Specify aggregate gossip messages, their proof wrappers and broadcast
-deadlines. Gossip deduplication must use the data, round and signers.
+##### Head votes
+
+The aggregator broadcasts `signed_aggregate_and_proof` on the
+`head_vote_aggregate` [topic](./p2p-interface.md#new-head_vote_aggregate)
+`get_head_vote_aggregate_due_ms(position)` milliseconds into the slot, if
+`should_broadcast_head_vote_aggregate(aggregate_vote, received_aggregates)`
+returns `True`.
+
+```python
+def should_broadcast_head_vote_aggregate(
+    aggregate: HeadVote,
+    received_aggregates: Sequence[HeadVote],
+) -> bool:
+    """
+    Return whether no aggregate in ``received_aggregates`` with the same data
+    as ``aggregate`` includes all of its voters.
+    """
+    voters = [credential.validator_index for credential in aggregate.credentials]
+    for received in received_aggregates:
+        if received.data != aggregate.data:
+            continue
+        received_voters = {credential.validator_index for credential in received.credentials}
+        if all(voter in received_voters for voter in voters):
+            return False
+    return True
+```
+
+`signed_aggregate_and_proof` is a `SignedHeadVoteAggregateAndProof` whose
+`message` holds the aggregator's index, `aggregate_vote` and its proof, and
+whose `signature` is obtained from:
+
+```python
+def get_head_vote_aggregate_and_proof_signature(
+    state: BeaconState,
+    aggregate_and_proof: HeadVoteAggregateAndProof,
+    privkey: Bytes32,
+) -> XMSSSignature:
+    slot = aggregate_and_proof.aggregate.data.slot
+    domain = get_domain(state, DOMAIN_HEAD_VOTE_AGGREGATE, compute_epoch_at_slot(slot))
+    signing_root = compute_signing_root(aggregate_and_proof, domain)
+    leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_HEAD_VOTE_AGGREGATE)
+    return xmss_sign(privkey, leaf_index, signing_root)
+```
+
+##### FG attestations
+
+The aggregator broadcasts `signed_aggregate_and_proof` on the
+`attestation_aggregate` [topic](./p2p-interface.md#new-attestation_aggregate)
+`get_aggregate_due_ms(position)` milliseconds into the slot, if
+`should_broadcast_aggregate(aggregate_attestation, received_aggregates)` returns
+`True`.
+
+```python
+def should_broadcast_aggregate(
+    aggregate: Attestation,
+    received_aggregates: Sequence[Attestation],
+) -> bool:
+    """
+    Return whether no aggregate in ``received_aggregates`` with the same data,
+    round and committee as ``aggregate`` includes all of its attesters.
+    """
+    received_bits: set[tuple[bool, ...]] = set()
+    for received in received_aggregates:
+        if received.data != aggregate.data:
+            continue
+        # [New in EIP8453]
+        if received.round != aggregate.round:
+            continue
+        if received.committee_bits != aggregate.committee_bits:
+            continue
+        received_bits.add(tuple(bool(bit) for bit in received.aggregation_bits))
+    aggregate_bits = tuple(bool(bit) for bit in aggregate.aggregation_bits)
+    return not is_non_strict_superset(received_bits, aggregate_bits)
+```
+
+`signed_aggregate_and_proof` is a `SignedAggregateAndProof` whose `message` is
+`get_aggregate_and_proof(aggregator_index, aggregate_attestation, proof)`, and
+whose `signature` is obtained from:
+
+```python
+def get_aggregate_and_proof_signature(
+    state: BeaconState,
+    aggregate_and_proof: AggregateAndProof,
+    privkey: Bytes32,
+) -> XMSSSignature:
+    # [Modified in EIP8453]
+    slot = compute_network_aggregate_slot(aggregate_and_proof.aggregate)
+    domain = get_domain(state, DOMAIN_AGGREGATE_AND_PROOF, compute_epoch_at_slot(slot))
+    signing_root = compute_signing_root(aggregate_and_proof, domain)
+    leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)
+    return xmss_sign(privkey, leaf_index, signing_root)
+```
 
 *Note*: See
 [`process_attestation`](./beacon-chain.md#modified-process_attestation) for the

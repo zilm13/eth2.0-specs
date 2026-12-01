@@ -15,6 +15,7 @@
   - [Modified `verify_block_body_operation_limits`](#modified-verify_block_body_operation_limits)
   - [New `is_finalized_ancestor`](#new-is_finalized_ancestor)
   - [New `get_latest_attestation_committee_slot`](#new-get_latest_attestation_committee_slot)
+  - [New `is_duty_attestation_data`](#new-is_duty_attestation_data)
   - [New `verify_head_vote_payload_status`](#new-verify_head_vote_payload_status)
 - [The gossip domain: gossipsub](#the-gossip-domain-gossipsub)
   - [Topics and messages](#topics-and-messages)
@@ -27,6 +28,7 @@
       - [New `attestation_aggregate`](#new-attestation_aggregate)
       - [Modified `proposer_slashing`](#modified-proposer_slashing)
       - [Modified `payload_attestation_message`](#modified-payload_attestation_message)
+      - [Modified `execution_payload`](#modified-execution_payload)
       - [Modified `execution_payload_bid`](#modified-execution_payload_bid)
       - [Modified `proposer_preferences`](#modified-proposer_preferences)
     - [Attestation subnets](#attestation-subnets)
@@ -53,20 +55,24 @@ Sync committees are removed in PQ, and with them the light client protocol, so
 the light client topics and request/response methods are no longer used.
 
 FG attestations replace beacon attestations on new attestation subnets, head
-votes are propagated on a new global topic, and the `Status` message carries the
-finalized slot instead of the finalized epoch.
+votes are propagated on a new global topic, aggregates of each are propagated on
+a global topic of their own, and the `Status` message carries the finalized slot
+instead of the finalized epoch.
 
 ## Presets
 
 ### Type-specific SSZ bounds
 
-EIP8453 changes the bound for slashing evidence to account for finality gadget
-attestations. Execution payload bids retain the bound specified in
+EIP8453 changes the bounds for slashing evidence and for aggregates to account
+for finality gadget attestations, and adds a bound for head vote aggregates.
+Execution payload bids retain the bound specified in
 [PQ](../pq/p2p-interface.md#type-specific-ssz-bounds).
 
-| Name                                 | Value                        |
-| ------------------------------------ | ---------------------------- |
-| `MAX_ATTESTER_SLASHING_SIZE_EIP8453` | `Uint64(4194506)` (= ~4 MiB) |
+| Name                                            | Value                        |
+| ----------------------------------------------- | ---------------------------- |
+| `MAX_ATTESTER_SLASHING_SIZE_EIP8453`            | `Uint64(4194522)` (= ~4 MiB) |
+| `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_EIP8453`   | `Uint64(1067742)` (= ~1 MiB) |
+| `MAX_SIGNED_HEAD_VOTE_AGGREGATE_AND_PROOF_SIZE` | `Uint64(2107813)` (= ~2 MiB) |
 
 ## Helpers
 
@@ -99,6 +105,14 @@ class Seen:
     attestation_validator_previous_targets: set[tuple[ValidatorIndex, Root]]
     # [New in EIP8453]
     head_vote_validator_slots: dict[tuple[Slot, XMSSPubkey], set[Root]]
+    # [New in EIP8453]
+    aggregator_rounds: set[tuple[Round, ValidatorIndex]]
+    # [New in EIP8453]
+    aggregate_bits: dict[tuple[Root, Round, CommitteeIndex], set[tuple[bool, ...]]]
+    # [New in EIP8453]
+    head_vote_aggregator_slots: set[tuple[Slot, ValidatorIndex]]
+    # [New in EIP8453]
+    head_vote_aggregate_voters: dict[Root, set[frozenset[ValidatorIndex]]]
 ```
 
 ### Modified `compute_fork_version`
@@ -252,6 +266,25 @@ def get_latest_attestation_committee_slot(
     return slot
 ```
 
+### New `is_duty_attestation_data`
+
+*Note*: The block of a slot can advance the height before the attestation
+committees of that slot vote. Their votes are then for the previous target and
+count towards no quorum, but still earn the reward of their duty, whose record
+names the target at the start of the slot.
+
+```python
+def is_duty_attestation_data(state: BeaconState, slot: Slot, data: AttestationData) -> bool:
+    """
+    Check if ``data`` votes for the target that ``state`` records for the FG
+    duties of ``slot``.
+    """
+    if slot > state.slot or slot + FG_REWARD_WINDOW < state.slot:
+        return False
+    row = state.reward_history[slot % len(state.reward_history)]
+    return len(row.flags) > 0 and data.target == row.target
+```
+
 ### New `verify_head_vote_payload_status`
 
 ```python
@@ -309,15 +342,17 @@ is removed, because voluntary exits are execution layer requests.
 
 The `beacon_block` and `attester_slashing` topics are updated with modified
 types, the `beacon_aggregate_and_proof` and `beacon_attestation_{subnet_id}`
-topics are deprecated, and the `head_vote` and `attestation_{subnet_id}` topics
-are new:
+topics are deprecated, and the `head_vote`, `head_vote_aggregate`,
+`attestation_aggregate` and `attestation_{subnet_id}` topics are new:
 
-| Name                      | Message Type                   |
-| ------------------------- | ------------------------------ |
-| `beacon_block`            | `SignedBeaconBlock` (modified) |
-| `attester_slashing`       | `AttesterSlashing` (modified)  |
-| `head_vote`               | `HeadVoteMessage`              |
-| `attestation_{subnet_id}` | `SingleAttestation` (modified) |
+| Name                      | Message Type                         |
+| ------------------------- | ------------------------------------ |
+| `beacon_block`            | `SignedBeaconBlock` (modified)       |
+| `attester_slashing`       | `AttesterSlashing` (modified)        |
+| `head_vote`               | `HeadVoteMessage`                    |
+| `head_vote_aggregate`     | `SignedHeadVoteAggregateAndProof`    |
+| `attestation_aggregate`   | `SignedAggregateAndProof` (modified) |
+| `attestation_{subnet_id}` | `SingleAttestation` (modified)       |
 
 *Note*: At the EIP8453 fork, nodes stop serving and validating the PQ topics
 when they convert their fork choice store, at the start of the fork slot (see
@@ -463,8 +498,67 @@ def validate_beacon_block_gossip(
 
 *Note*: The `AttesterSlashing` type is modified to carry FG attestations, each
 with a `proof` of its attesters' signatures in place of an aggregate signature.
-The validation logic is unchanged. `MAX_ATTESTER_SLASHING_SIZE_EIP8453`
-supersedes `MAX_ATTESTER_SLASHING_SIZE_PQ` for this topic.
+`MAX_ATTESTER_SLASHING_SIZE_EIP8453` supersedes `MAX_ATTESTER_SLASHING_SIZE_PQ`
+for this topic.
+
+```python
+def validate_attester_slashing_gossip(
+    seen: Seen,
+    store: Store,
+    attester_slashing: AttesterSlashing,
+) -> None:
+    """
+    Validate an AttesterSlashing for gossip propagation.
+    Raises GossipIgnore or GossipReject on validation failure.
+    """
+    attestation_1 = attester_slashing.attestation_1
+    attestation_2 = attester_slashing.attestation_2
+
+    attesting_indices_1 = set(attestation_1.attesting_indices)
+    attesting_indices_2 = set(attestation_2.attesting_indices)
+    slashable_indices = attesting_indices_1.intersection(attesting_indices_2)
+
+    # [IGNORE] At least one index in the intersection has not yet been seen
+    new_indices = slashable_indices.difference(seen.attester_slashing_indices)
+    if len(new_indices) == 0:
+        raise GossipIgnore("all attester slashing indices already seen")
+
+    # [REJECT] The attestation data is slashable under the finality gadget rules
+    if not is_slashable_attestation_data(attestation_1.data, attestation_2.data):
+        raise GossipReject("attestation data is not slashable")
+
+    # [Modified in EIP8453]
+    state = get_block_state(store, get_head(store).root)
+
+    # [REJECT] All validator indices in the first indexed attestation are valid
+    if any(index >= len(state.validators) for index in attestation_1.attesting_indices):
+        raise GossipReject("validator index out of range in indexed attestation 1")
+
+    # [REJECT] The first indexed attestation has valid properties
+    if not is_valid_indexed_attestation(state, attestation_1):
+        raise GossipReject("invalid indexed attestation 1")
+
+    # [REJECT] All validator indices in the second indexed attestation are valid
+    if any(index >= len(state.validators) for index in attestation_2.attesting_indices):
+        raise GossipReject("validator index out of range in indexed attestation 2")
+
+    # [REJECT] The second indexed attestation has valid properties
+    if not is_valid_indexed_attestation(state, attestation_2):
+        raise GossipReject("invalid indexed attestation 2")
+
+    # [REJECT] At least one validator in the intersection is slashable
+    slashable_any = False
+    current_epoch = get_current_epoch(state)
+    for index in slashable_indices:
+        if is_slashable_validator(state.validators[index], current_epoch):
+            slashable_any = True
+            break
+    if not slashable_any:
+        raise GossipReject("no slashable validators in intersection")
+
+    # Mark these indices as seen
+    seen.attester_slashing_indices.update(slashable_indices)
+```
 
 ##### New `head_vote`
 
@@ -573,27 +667,253 @@ def validate_head_vote_gossip(
 
 ##### New `head_vote_aggregate`
 
-*TODO*: Specify this topic, which propagates aggregated head votes, together
-with aggregator selection in the honest validator guide.
+This topic is used to propagate aggregated head votes as
+`SignedHeadVoteAggregateAndProof`, from the head vote aggregators of a slot to
+the proposers that include them. A head vote in a block carries no signature, so
+an aggregate on the wire carries a `proof` of the signatures of its voters,
+which the proposer merges into the block's `proof`. Aggregates are not applied
+to fork choice, which counts the signed head votes of the `head_vote` topic.
 
-*TODO*: Specify the message of this topic. A head vote in a block carries no
-signature, so an aggregate on the wire must carry a STARK `proof` of the
-signatures of its voters, which the proposer merges into the block's `proof`.
+Each aggregator may propagate one aggregate per slot. An aggregate whose voters
+are all in an aggregate already seen for the same data is not propagated.
+`MAX_SIGNED_HEAD_VOTE_AGGREGATE_AND_PROOF_SIZE` bounds the messages of this
+topic.
+
+```python
+def validate_head_vote_aggregate_gossip(
+    seen: Seen,
+    store: Store,
+    signed_aggregate_and_proof: SignedHeadVoteAggregateAndProof,
+    current_time_ms: Uint64,
+    block_payload_statuses: dict[Root, PayloadValidationStatus],
+) -> None:
+    """
+    Validate a SignedHeadVoteAggregateAndProof for gossip propagation.
+    Raises GossipIgnore or GossipReject on validation failure.
+    """
+    aggregate_and_proof = signed_aggregate_and_proof.message
+    aggregate = aggregate_and_proof.aggregate
+    aggregator_index = aggregate_and_proof.aggregator_index
+    data = aggregate.data
+
+    # [REJECT] The aggregate's slot is at or after the EIP8453 fork
+    if compute_epoch_at_slot(data.slot) < EIP8453_FORK_EPOCH:
+        raise GossipReject("head vote aggregate's slot is pre-eip8453")
+
+    # [IGNORE] The aggregate is for the current or previous slot
+    if not is_within_slot_range(store, data.slot, Uint64(1), current_time_ms):
+        raise GossipIgnore("head vote aggregate is not for the current or previous slot")
+
+    # [REJECT] The aggregate has voters, in ascending order without duplicates
+    indices = [credential.validator_index for credential in aggregate.credentials]
+    if len(indices) == 0 or indices != sorted(set(indices)):
+        raise GossipReject("head vote aggregate voters are not sorted and unique")
+
+    # [IGNORE] A valid aggregate with a superset of voters has not already been seen
+    data_root = hash_tree_root(data)
+    voters = frozenset(indices)
+    for seen_voters in seen.head_vote_aggregate_voters.get(data_root, set()):
+        if all(voter in seen_voters for voter in voters):
+            raise GossipIgnore("already seen head vote aggregate with these voters")
+
+    # [IGNORE] This is the first valid aggregate for this slot and aggregator
+    aggregator_key = (data.slot, aggregator_index)
+    if aggregator_key in seen.head_vote_aggregator_slots:
+        raise GossipIgnore("already seen head vote aggregate for this slot and aggregator")
+
+    # [IGNORE] The block being voted for has been seen (via gossip or non-gossip sources)
+    # (MAY be queued until block is retrieved)
+    block_root = data.beacon_block_root
+    if block_root not in store.blocks:
+        raise GossipIgnore("block being voted for has not been seen")
+
+    # [REJECT] The block being voted for passes validation
+    if block_root not in store.block_states:
+        raise GossipReject("block being voted for failed validation")
+
+    # [REJECT] The block being voted for is not from a later slot than the aggregate
+    if store.blocks[block_root].slot > data.slot:
+        raise GossipReject("block being voted for is from a later slot")
+
+    # [IGNORE] The finalized block is an ancestor of the block being voted for
+    finalized_root = store.finalized_checkpoint.root
+    if finalized_root != Root() and not is_ancestor_root(store, block_root, finalized_root):
+        raise GossipIgnore("finalized block is not an ancestor of the block being voted for")
+
+    # The payload status is consistent with the block being voted for
+    verify_head_vote_payload_status(store, data, block_payload_statuses)
+
+    state = get_block_state(store, block_root)
+
+    # [REJECT] The payload status is valid on the voted head
+    if not is_head_vote_payload_status_valid(state, data):
+        raise GossipReject("invalid head vote payload status")
+
+    # [REJECT] Every voter has a winning opening on the voted head
+    for credential in aggregate.credentials:
+        index = credential.validator_index
+        if get_head_vote_weight(state, data.slot, index, credential.proof) == 0:
+            raise GossipReject("head vote aggregate voter has no ticket")
+
+    head_state = get_block_state(store, get_head(store).root)
+
+    # [IGNORE] The head state knows the head vote aggregation committee of the slot
+    epoch = compute_epoch_at_slot(data.slot)
+    head_epoch = get_current_epoch(head_state)
+    if epoch + 1 < head_epoch or epoch > head_epoch + MIN_SEED_LOOKAHEAD:
+        raise GossipIgnore("head vote aggregation committee is not known")
+
+    # [REJECT] The validator is one of the slot's head vote aggregators
+    if not is_head_vote_aggregator(head_state, data.slot, aggregator_index):
+        raise GossipReject("validator is not selected as head vote aggregator")
+
+    # [REJECT] The aggregator signature is valid
+    domain = get_domain(head_state, DOMAIN_HEAD_VOTE_AGGREGATE, epoch)
+    signing_root = compute_signing_root(aggregate_and_proof, domain)
+    leaf_index = compute_xmss_leaf_index(data.slot, LEAF_OFFSET_HEAD_VOTE_AGGREGATE)
+    pubkey = head_state.validators[aggregator_index].pubkey
+    if not xmss_verify(pubkey, leaf_index, signing_root, signed_aggregate_and_proof.signature):
+        raise GossipReject("invalid aggregator signature")
+
+    # [REJECT] The aggregate proof is valid
+    statement = get_head_vote_statement(state, aggregate)
+    if not stark_verify_aggregates([statement], aggregate_and_proof.proof):
+        raise GossipReject("invalid head vote aggregate proof")
+
+    # Mark this aggregate as seen
+    seen.head_vote_aggregator_slots.add(aggregator_key)
+    if data_root not in seen.head_vote_aggregate_voters:
+        seen.head_vote_aggregate_voters[data_root] = set()
+    seen.head_vote_aggregate_voters[data_root].add(voters)
+```
 
 ##### New `attestation_aggregate`
 
-An aggregate can still be relayed after the height advances or a checkpoint
-finalizes if a vote can earn an outstanding reward or record activity for its
-assigned target under `process_attestation`. If an omitted vote is held as a
-`SingleAttestation`, it can be relayed here in a one-signer aggregate using the
-original committee epoch. The usual validation rules still apply on the
-attestation subnet.
-
-*TODO*: Specify this topic, which propagates aggregated FG attestations.
-
-*TODO*: Specify the message of this topic. An attestation carries no signature,
-so an aggregate on the wire must carry a STARK `proof` of the signatures of its
+This topic is used to propagate aggregated FG attestations as
+`SignedAggregateAndProof`, from the aggregators of an attestation committee to
+the proposers that include them. An attestation in a block carries no signature,
+so an aggregate on the wire carries a `proof` of the signatures of its
 attesters, which the proposer merges into the block's `proof`.
+
+An aggregate on the wire is of one attestation committee and one round. Each
+aggregator may propagate one aggregate per round, of the latest slot of its
+committee that has started. As on the attestation subnets, only aggregates for
+the current target of the head state, and for its previous target that can still
+be included with an effect, are propagated. An aggregate whose attesters are all
+in an aggregate already seen for the same data, round and committee is not
+propagated. `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_EIP8453` supersedes
+`MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ` for this topic.
+
+*Note*: A vote that no aggregate carries can still earn its reward or record
+activity for its assigned target. A proposer that holds it as a
+`SingleAttestation` can prove it and include it itself.
+
+```python
+def validate_attestation_aggregate_gossip(
+    seen: Seen,
+    store: Store,
+    signed_aggregate_and_proof: SignedAggregateAndProof,
+    current_time_ms: Uint64,
+) -> None:
+    """
+    Validate a SignedAggregateAndProof for gossip propagation.
+    Raises GossipIgnore or GossipReject on validation failure.
+    """
+    aggregate_and_proof = signed_aggregate_and_proof.message
+    aggregate = aggregate_and_proof.aggregate
+    aggregator_index = aggregate_and_proof.aggregator_index
+    data = aggregate.data
+
+    # [REJECT] Exactly one committee is specified by the committee bits
+    committee_indices = get_committee_indices(aggregate.committee_bits)
+    if len(committee_indices) != 1:
+        raise GossipReject("aggregate committee bits must specify exactly one committee")
+    committee_index = committee_indices[0]
+
+    # [REJECT] The attestation data is well formed
+    if not is_well_formed_attestation_data(data):
+        raise GossipReject("attestation data is not well formed")
+
+    # [IGNORE] The aggregate is of the latest slot of its committee that has started
+    slot = get_latest_attestation_committee_slot(store, committee_index, current_time_ms)
+    if slot is None or aggregate.round != compute_round_at_slot(slot):
+        raise GossipIgnore("aggregate is not of the latest slot of its committee")
+
+    # [IGNORE] A valid aggregate with a superset of aggregation bits has not already been seen
+    aggregate_key = (hash_tree_root(data), aggregate.round, committee_index)
+    aggregate_bits = tuple(bool(bit) for bit in aggregate.aggregation_bits)
+    seen_bits = seen.aggregate_bits.get(aggregate_key, set())
+    if is_non_strict_superset(seen_bits, aggregate_bits):
+        raise GossipIgnore("already seen aggregate for this data")
+
+    # [IGNORE] This is the first valid aggregate for this round and aggregator
+    aggregator_key = (aggregate.round, aggregator_index)
+    if aggregator_key in seen.aggregator_rounds:
+        raise GossipIgnore("already seen aggregate for this round and aggregator")
+
+    head = get_head(store)
+    state = get_block_state(store, head.root)
+    target = state.target_checkpoint.copy()
+    if target.root == Root():
+        # The head block is the target of the head state's height
+        target.root = head.root
+
+    # [IGNORE] The aggregate is for the current or the previous target of the
+    # head state (MAY be queued until the target block is retrieved)
+    if data.target != target and not is_previous_target_attestation_data(state, data):
+        raise GossipIgnore("aggregate is not for the current or previous target")
+
+    # [IGNORE] An aggregate for the previous target has an effect: its finality
+    # pair names a pending justification of the head state, or it votes for
+    # the target of its duty
+    if data.target != target:
+        is_pending = any(pending.checkpoint == data.finality for pending in state.pending_finality)
+        if not is_pending and not is_duty_attestation_data(state, slot, data):
+            raise GossipIgnore("previous-target aggregate has no effect")
+
+    # [REJECT] The aggregate's epoch is the epoch of its target
+    epoch = get_attestation_epoch(state, data)
+    if aggregate.epoch != epoch:
+        raise GossipReject("aggregate epoch is not the epoch of its target")
+
+    # [REJECT] The number of aggregation bits matches the committee size
+    committee = get_attestation_committee(state, epoch, committee_index)
+    if len(aggregate.aggregation_bits) != len(committee):
+        raise GossipReject("aggregation bits length does not match committee size")
+
+    # [REJECT] The aggregate attestation has participants
+    if not any(aggregate.aggregation_bits):
+        raise GossipReject("aggregate has no participants")
+
+    # [IGNORE] The head state knows the aggregation committees of the slot
+    slot_epoch = compute_epoch_at_slot(slot)
+    head_epoch = get_current_epoch(state)
+    if slot_epoch + 1 < head_epoch or slot_epoch > head_epoch + MIN_SEED_LOOKAHEAD:
+        raise GossipIgnore("aggregation committee is not known")
+
+    # [REJECT] The validator is one of the committee's aggregators
+    if not is_aggregator(state, slot, committee_index, aggregator_index):
+        raise GossipReject("validator is not selected as aggregator")
+
+    # [REJECT] The aggregator signature is valid
+    domain = get_domain(state, DOMAIN_AGGREGATE_AND_PROOF, slot_epoch)
+    signing_root = compute_signing_root(aggregate_and_proof, domain)
+    leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)
+    pubkey = state.validators[aggregator_index].pubkey
+    if not xmss_verify(pubkey, leaf_index, signing_root, signed_aggregate_and_proof.signature):
+        raise GossipReject("invalid aggregator signature")
+
+    # [REJECT] The aggregate proof is valid
+    statements = get_attestation_statements(state, aggregate)
+    if not stark_verify_aggregates(statements, aggregate_and_proof.proof):
+        raise GossipReject("invalid aggregate proof")
+
+    # Mark this aggregate as seen
+    seen.aggregator_rounds.add(aggregator_key)
+    if aggregate_key not in seen.aggregate_bits:
+        seen.aggregate_bits[aggregate_key] = set()
+    seen.aggregate_bits[aggregate_key].add(aggregate_bits)
+```
 
 ##### Modified `proposer_slashing`
 
@@ -714,6 +1034,132 @@ def validate_payload_attestation_message_gossip(
 
     # Mark this payload_attestation as seen
     seen.payload_attestation_validators.add(payload_attestation_key)
+```
+
+##### Modified `execution_payload`
+
+*Note*: This function is modified to read the finalized slot from the finality
+gadget. Envelopes of blocks from before the fork are not propagated on this
+topic, and are fetched by request/response instead.
+
+```python
+def validate_execution_payload_envelope_gossip(
+    seen: Seen,
+    store: Store,
+    signed_execution_payload_envelope: SignedExecutionPayloadEnvelope,
+) -> None:
+    """
+    Validate a SignedExecutionPayloadEnvelope for gossip propagation.
+    Raises GossipIgnore or GossipReject on validation failure.
+    """
+    envelope = signed_execution_payload_envelope.message
+    payload = envelope.payload
+    block_root = envelope.beacon_block_root
+
+    # [IGNORE] The node has not seen another valid envelope for this block root from this builder
+    envelope_key = (block_root, envelope.builder_index)
+    if envelope_key in seen.execution_payload_envelopes:
+        raise GossipIgnore("already seen envelope for this block root from this builder")
+
+    # [IGNORE] The envelope's block root has been seen (via gossip or non-gossip sources)
+    # (MAY be queued until block is retrieved)
+    if block_root not in store.blocks:
+        raise GossipIgnore("envelope's block has not been seen")
+
+    # [REJECT] The envelope's block passes validation
+    if block_root not in store.block_states:
+        raise GossipReject("envelope's block failed validation")
+
+    block = store.blocks[block_root]
+    bid = block.body.signed_execution_payload_bid.message
+
+    # [New in EIP8453]
+    # [IGNORE] The envelope's block is from a slot at or after the EIP8453 fork
+    if compute_epoch_at_slot(block.slot) < EIP8453_FORK_EPOCH:
+        raise GossipIgnore("envelope's block is from a slot before the eip8453 fork")
+
+    # [Modified in EIP8453]
+    state = get_block_state(store, block_root)
+
+    # [Modified in EIP8453]
+    # [IGNORE] The envelope is from a slot greater than or equal to the latest finalized slot
+    head_state = get_block_state(store, get_head(store).root)
+    if payload.slot_number < head_state.finalized_slot:
+        raise GossipIgnore("envelope is from a slot before the latest finalized slot")
+
+    # [REJECT] The block's slot matches the payload's slot number
+    if block.slot != payload.slot_number:
+        raise GossipReject("block's slot does not match payload's slot number")
+
+    # [REJECT] The envelope's parent beacon block root matches the block's parent root
+    if envelope.parent_beacon_block_root != block.parent_root:
+        raise GossipReject("envelope's parent beacon block root does not match the block's")
+
+    # [REJECT] The envelope is from the builder committed to by the bid
+    if envelope.builder_index != bid.builder_index:
+        raise GossipReject("envelope's builder index does not match the bid's builder index")
+
+    # [REJECT] The payload's previous randao matches the bid's previous randao
+    if payload.prev_randao != bid.prev_randao:
+        raise GossipReject("payload's previous randao does not match the bid's previous randao")
+
+    # [REJECT] The payload's gas limit matches the bid's gas limit
+    if payload.gas_limit != bid.gas_limit:
+        raise GossipReject("payload's gas limit does not match the bid's gas limit")
+
+    # [REJECT] The payload's block hash matches the bid's block hash
+    if payload.block_hash != bid.block_hash:
+        raise GossipReject("payload's block hash does not match the bid's block hash")
+
+    # [REJECT] The envelope's execution requests root matches the bid's execution requests root
+    if hash_tree_root(envelope.execution_requests) != bid.execution_requests_root:
+        raise GossipReject("envelope's execution requests root does not match the bid's")
+
+    # [REJECT] The execution request counts are within their limits
+    verify_execution_requests_limits(envelope.execution_requests)
+
+    # [REJECT] The number of withdrawals is within the limit
+    if len(payload.withdrawals) > MAX_WITHDRAWALS_PER_PAYLOAD:
+        raise GossipReject("too many withdrawals")
+
+    # [REJECT] The number of transactions is within the limit implied by the parent payload's gas limit
+    max_gas_limit = get_max_payload_gas_limit(store, block)
+    max_payload_transactions = max_gas_limit // MIN_TRANSACTION_GAS
+    if len(payload.transactions) > max_payload_transactions:
+        raise GossipReject("too many transactions")
+
+    # [REJECT] The payload builds on the execution head of the block's post-state
+    if payload.parent_hash != state.latest_block_hash:
+        raise GossipReject("payload's parent hash does not match the latest block hash")
+
+    # [REJECT] The payload's timestamp is correct with respect to the slot
+    if payload.timestamp != compute_time_at_slot(state.genesis_time, block.slot):
+        raise GossipReject("incorrect execution payload timestamp")
+
+    # [REJECT] The payload contains no empty transactions
+    if any(len(transaction) == 0 for transaction in payload.transactions):
+        raise GossipReject("payload contains an empty transaction")
+
+    # [REJECT] The payload's withdrawals match the withdrawals expected by the block's post-state
+    if hash_tree_root(payload.withdrawals) != hash_tree_root(state.payload_expected_withdrawals):
+        raise GossipReject("payload's withdrawals do not match the expected withdrawals")
+
+    # [REJECT] The payload's block hash is computed correctly
+    block_hash = compute_execution_block_hash(
+        payload,
+        envelope.parent_beacon_block_root,
+        envelope.execution_requests,
+    )
+    if payload.block_hash != block_hash:
+        raise GossipReject("payload's block hash is not computed correctly")
+
+    # [REJECT] The envelope signature is valid
+    if not verify_execution_payload_envelope_signature(state, signed_execution_payload_envelope):
+        raise GossipReject("invalid envelope signature")
+
+    # Mark this envelope as seen and store its payload
+    seen.execution_payload_envelopes.add(envelope_key)
+    seen.execution_payloads[payload.block_hash] = payload
 ```
 
 ##### Modified `execution_payload_bid`
@@ -947,11 +1393,12 @@ The `attestation_{subnet_id}` topics, where each committee index maps to some
 attestations carry neither a slot nor a block root. Each validator may propagate
 one attestation per round, in the slot of its attestation committee. Only
 attestations for the current target of the head state, and attestations for its
-previous target whose finality pair names a pending justification of the head
-state, are propagated, as only those can be included with an effect. An
-attestation for the previous target uses its own seen key, one per validator and
-previous target, so it does not take the round of the validator's attestation
-for the current target.
+previous target that can still be included with an effect, are propagated. An
+attestation for the previous target has an effect if its finality pair names a
+pending justification of the head state, or if it votes for the target of its
+duty, whose reward it can still earn. It uses its own seen key, one per
+validator and previous target, so it does not take the round of the validator's
+attestation for the current target.
 
 There are `ATTESTATION_SUBNET_COUNT_PQ` attestation subnets. `Attnets` keeps its
 length of `ATTESTATION_SUBNET_COUNT` bits, so `MetaData` and the `attnets` ENR
@@ -1027,10 +1474,14 @@ def validate_attestation_gossip(
         if attestation.round != compute_round_at_slot(slot):
             raise GossipIgnore("attestation round is not the round of its committee's slot")
     else:
-        # [IGNORE] The finality pair of an attestation for the previous target
-        # names a pending justification of the head state
-        if not any(pending.checkpoint == data.finality for pending in state.pending_finality):
-            raise GossipIgnore("previous-target attestation has no pending finality pair")
+        # [IGNORE] An attestation for the previous target has an effect: its
+        # finality pair names a pending justification of the head state, or it
+        # votes for the target of its duty in this round
+        is_pending = any(pending.checkpoint == data.finality for pending in state.pending_finality)
+        is_duty_round = attestation.round == compute_round_at_slot(slot)
+        is_duty = is_duty_round and is_duty_attestation_data(state, slot, data)
+        if not is_pending and not is_duty:
+            raise GossipIgnore("previous-target attestation has no effect")
         # [IGNORE] No other valid attestation for the previous target seen for
         # this validator; it never takes the round of an attestation for the
         # current target

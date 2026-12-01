@@ -10,6 +10,9 @@
   - [Fork trigger](#fork-trigger)
   - [Upgrading the fork choice store](#upgrading-the-fork-choice-store)
   - [Upgrading the state](#upgrading-the-state)
+- [Genesis](#genesis)
+  - [New `initialize_genesis_state`](#new-initialize_genesis_state)
+  - [New `get_genesis_block`](#new-get_genesis_block)
 
 <!-- mdformat-toc end -->
 
@@ -32,6 +35,21 @@ Warning: this configuration is not definitive.
 ### Fork trigger
 
 The fork is triggered at epoch `EIP8453_FORK_EPOCH`.
+
+*TODO*: Keep the attestations from before the fork slashable. EIP-8453 requires
+that they remain slashable under Casper FFG, including surround votes, through a
+legacy attester slashing operation. This fork has none: `attester_slashings`
+holds only FG attestations, so a validator is no longer accountable for its PQ
+attestations once the fork activates. A network that activates EIP8453 at
+genesis has no such attestations.
+
+*TODO*: Define which attestation from before the fork is slashable together with
+which FG attestation. No rule compares them: an FG attestation has no source and
+no epoch, and the upgrade starts the finality gadget from the finalized
+checkpoint of Casper FFG and drops its justified checkpoint. A validator can
+therefore vote to finalize a checkpoint before the fork, vote on a branch
+without that checkpoint after it, and not be slashable. EIP-8453 leaves the
+mapping of old checkpoints and signing records open.
 
 ### Upgrading the fork choice store
 
@@ -195,4 +213,59 @@ def upgrade_to_eip8453(pre: pq.BeaconState) -> BeaconState:
     post.aggregation_committee_window = initialize_aggregation_committee_window(post)
 
     return post
+```
+
+## Genesis
+
+A network can activate EIP8453 at genesis, with `EIP8453_FORK_EPOCH` and the
+fork epochs before it set to `GENESIS_EPOCH`. Such a network never upgrades a
+running chain. It holds no PQ blocks or states and does not use
+`upgrade_store_to_eip8453`.
+
+Its genesis state is `initialize_genesis_state(pre)`, where `pre` is the PQ
+genesis state of its validators and builders, and its genesis block is
+`get_genesis_block(state)`. A node that starts at genesis builds its store with
+`get_forkchoice_store(state, get_genesis_block(state))`.
+
+*Note*: The finality gadget starts at height 0 with the zero root, which stands
+for the genesis block, as its justified and finalized checkpoint. The genesis
+block is the target of height 1, and the store trusts it as justified and
+finalized at that height. The AC bootstrap is that of `upgrade_to_eip8453`, with
+the genesis RANDAO mix as the seed of both snapshots.
+
+### New `initialize_genesis_state`
+
+*Note*: The genesis block is an EIP8453 block, so the header of the state
+commits to an EIP8453 block body. A state cannot contain the root of its own
+block, so the root of the height 1 target is left empty for the first
+`process_slot` to fill in.
+
+```python
+def initialize_genesis_state(pre: pq.BeaconState) -> BeaconState:
+    """
+    Return the genesis state of a network that activates EIP8453 at genesis,
+    where ``pre`` is the PQ genesis state of its validators and builders.
+    """
+    assert pre.slot == GENESIS_SLOT
+    state = upgrade_to_eip8453(pre)
+    state.latest_block_header = BeaconBlockHeader.empty()
+    state.latest_block_header.body_root = hash_tree_root(get_genesis_block(state).body)
+    state.target_checkpoint = HeightCheckpoint(height=Height(1), root=Root())
+    return state
+```
+
+### New `get_genesis_block`
+
+*Note*: The body of the genesis block is empty but for its bid, which is the
+latest execution payload bid of the genesis state.
+
+```python
+def get_genesis_block(state: BeaconState) -> BeaconBlock:
+    """
+    Return the genesis block of the genesis ``state``.
+    """
+    block = BeaconBlock.empty()
+    block.state_root = hash_tree_root(state)
+    block.body.signed_execution_payload_bid.message = state.latest_execution_payload_bid
+    return block
 ```

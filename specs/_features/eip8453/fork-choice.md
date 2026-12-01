@@ -2,6 +2,9 @@
 
 <!-- mdformat-toc start --slug=github --no-anchors --maxlevel=6 --minlevel=2 -->
 
+- [Protocols](#protocols)
+  - [`ExecutionEngine`](#executionengine)
+    - [Modified `notify_forkchoice_updated`](#modified-notify_forkchoice_updated)
 - [Internal API](#internal-api)
   - [New `get_ac_frame`](#new-get_ac_frame)
   - [New `get_ac_proposal`](#new-get_ac_proposal)
@@ -17,6 +20,27 @@ The fork-choice APIs use the [local store](./fork-choice/local-store.md), the
 [available chain](./fork-choice/available-chain.md), and the
 [finality gadget](./fork-choice/finality-gadget.md).
 
+## Protocols
+
+### `ExecutionEngine`
+
+#### Modified `notify_forkchoice_updated`
+
+The confirmation of the available chain replaces the fast confirmation rule, so
+`finalized_block_hash` and `safe_block_hash` **MUST** be computed as follows.
+All other semantics of `notify_forkchoice_updated` and its invocation are
+inherited from prior forks.
+
+- `finalized_block_hash = finalized_block_bid.parent_block_hash`,
+- `safe_block_hash = get_confirmed_execution_block_hash(store)`.
+
+Where:
+
+- `finalized_block = store.blocks[store.finalized_checkpoint.root]`,
+- `finalized_block_bid = finalized_block.body.signed_execution_payload_bid.message`.
+
+*Note*: `get_safe_execution_block_hash` is deprecated.
+
 ## Internal API
 
 ### New `get_ac_frame`
@@ -26,7 +50,8 @@ the deepest viable effective live fast-lock node whose vote slot is at least the
 current slot minus two. Otherwise it is the deepest viable non-genesis ancestor
 of the highest effective live lock (including that lock itself) accepted locally
 by the start of the slot `DEEP_FG_SOURCE_SLOTS` ago. Time before joining,
-restart, or fork activation does not count. With no such node, return `None`.
+restart, or fork activation does not count. With no such node, or on a node that
+is not [joined](./fork-choice/local-store.md#new-is_joined), return `None`.
 
 The AC frame is used by validators at scheduled FG duties. Each duty reads the
 currently eligible source; publication is deduplicated by each validator's
@@ -36,6 +61,8 @@ duty may therefore read a source equal to or ancestral to an earlier source.
 ```python
 def get_ac_frame(store: Store) -> ForkChoiceNode | None:
     assert get_time_into_slot_ms(store) >= get_support_cutoff_ms()
+    if not is_joined(store):
+        return None
 
     current_slot = get_current_slot(store)
     fg_frame = get_fg_frame(store)
@@ -75,7 +102,8 @@ thresholds are infinite, so whether a vote is support depends only on its data
 and the store, not on when the vote or its block was received. If the
 declaration cap is exceeded, votes by pubkeys with tickets in the current tally
 state, including their equivocation evidence, take priority. Within each
-priority group, declarations keep pool order.
+priority group, declarations keep pool order. A node that is not
+[joined](./fork-choice/local-store.md#new-is_joined) makes no proposal.
 
 See
 [the Lean proposal construction](https://github.com/ethlabs-org/verified-consensus/commit/43a5db7af687087aad91520567199df476404743)
@@ -86,6 +114,7 @@ def get_ac_proposal(
     store: Store,
 ) -> tuple[ForkChoiceNode, HeadVoteDeclarations, HeadVoteSupportBits]:
     assert get_time_into_slot_ms(store) == Uint64(0)
+    assert is_joined(store)
 
     current_slot = get_current_slot(store)
     assert current_slot > GENESIS_SLOT
@@ -149,13 +178,16 @@ def get_ac_proposal(
 *Note*: Prepares the head once
 [`get_declared_votes_and_readiness`](./fork-choice/available-chain.md#new-get_declared_votes_and_readiness)
 reports ready, or at the head-vote deadline without requiring readiness. Returns
-`None` before readiness or after a missed deadline. The prepared result remains
-stable for the slot. Merges the frozen local P2P view with views from current
-slot proposals, then walks the voter's viable subtree, falling back to the full
-FG tree if that subtree is empty.
+`None` before readiness, after a missed deadline, or on a node that is not
+[joined](./fork-choice/local-store.md#new-is_joined). The prepared result
+remains stable for the slot. Merges the frozen local P2P view with views from
+current slot proposals, then walks the voter's viable subtree, falling back to
+the full FG tree if that subtree is empty.
 
 ```python
 def get_ac_vote_head(store: Store) -> ForkChoiceNode | None:
+    if not is_joined(store):
+        return None
     current_slot = get_current_slot(store)
     if store.prepared_head_vote is not None and store.prepared_head_vote[0] == current_slot:
         return store.prepared_head_vote[1]

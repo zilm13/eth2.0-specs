@@ -15,14 +15,17 @@
   - [New `get_deepest_node`](#new-get_deepest_node)
   - [New `is_compatible`](#new-is_compatible)
   - [New `get_subtree`](#new-get_subtree)
+  - [New `is_joined`](#new-is_joined)
   - [Modified `get_parent_payload_status`](#modified-get_parent_payload_status)
   - [Modified `is_parent_node_full`](#modified-is_parent_node_full)
+  - [Modified `should_extend_payload`](#modified-should_extend_payload)
   - [New `get_upgraded_state`](#new-get_upgraded_state)
   - [New `get_block_state`](#new-get_block_state)
   - [New `get_block_pre_state`](#new-get_block_pre_state)
   - [Store mutators](#store-mutators)
     - [New `record_block_receipt_time`](#new-record_block_receipt_time)
     - [New `record_payload_receipt_time`](#new-record_payload_receipt_time)
+    - [New `restart_available_chain`](#new-restart_available_chain)
 - [Handlers](#handlers)
   - [Modified `on_tick`](#modified-on_tick)
   - [Modified `on_block`](#modified-on_block)
@@ -45,9 +48,21 @@ aggregates in a block carry no signature, and `process_stark` proves their
 signatures; they count only for builder payments. Head vote declarations carry
 no signature and are used only if the store holds the signed vote.
 
-Joining and restart handling are left to clients, outside these handlers. Before
-serving duties after joining or restarting, set `deep_since_ms` to the current
-wall-clock time in milliseconds, even when restoring a saved store.
+A node that joins or restarts waits before it serves duties. A node that joins
+builds its store from an anchor with `get_forkchoice_store`, which holds no
+locks, confirmations or head votes. A node that restarts keeps its blocks,
+states and payloads, its checkpoints, its locks with their expiry slots and its
+latest confirmation. It also keeps its
+[FG attestation pool](../validator.md#attestations), so that the votes of blocks
+that leave the chain can be included again at once. Before it handles a message,
+either node calls [`restart_available_chain`](#new-restart_available_chain) with
+the current wall-clock time in milliseconds, which drops the head votes, saved
+confirmations and receipt times it holds. The node is joined, as given by
+[`is_joined`](#new-is_joined), once it has been awake since the start of the
+previous slot, so that it has missed no head vote of that slot. Until then it
+prepares no head vote, moves no lock, updates no confirmation, makes no proposal
+and gives no FG source. A node that starts at genesis is joined from the first
+slot.
 
 At the fork, a node converts its PQ store with `upgrade_store_to_eip8453`. The
 store keeps the blocks and post-states it holds, and the post-states of blocks
@@ -87,7 +102,8 @@ class Store:
     # Removed `unrealized_justified_checkpoint`
     # [Modified in EIP8453]
     # Removed `unrealized_finalized_checkpoint`
-    proposer_boost_root: Root
+    # [Modified in EIP8453]
+    # Removed `proposer_boost_root`
     # [Modified in EIP8453]
     # Removed `equivocating_indices`
     # [Modified in EIP8453]
@@ -109,6 +125,7 @@ class Store:
     payload_data_availability_vote: dict[Root, list[Boolean | None]]
     # [New in EIP8453]
     max_height: Height
+    awake_since_ms: Uint64
     deep_since_ms: Uint64
     block_receipt_times: dict[Root, Uint64]
     payload_receipt_times: dict[Root, Uint64]
@@ -148,7 +165,6 @@ def get_forkchoice_store(anchor_state: BeaconState, anchor_block: BeaconBlock) -
         # [Modified in EIP8453]
         justified_checkpoint=justified_checkpoint,
         finalized_checkpoint=finalized_checkpoint,
-        proposer_boost_root=Root(),
         blocks={anchor_root: anchor_block.copy()},
         block_states={anchor_root: anchor_state.copy()},
         payloads={},
@@ -156,6 +172,7 @@ def get_forkchoice_store(anchor_state: BeaconState, anchor_block: BeaconBlock) -
         payload_data_availability_vote={anchor_root: [None] * PTC_SIZE_PQ},
         # [New in EIP8453]
         max_height=anchor_height,
+        awake_since_ms=time_ms,
         deep_since_ms=time_ms,
         block_receipt_times={anchor_root: time_ms},
         payload_receipt_times={},
@@ -178,7 +195,8 @@ FFG checkpoint, as in `upgrade_to_eip8453`, so the store's justified and
 finalized checkpoints are that block at height 0. Every block before the fork is
 the target of height 1 on its own branch. Blocks before the fork count as
 received at the start of their slot. The AC starts with no locks, confirmations
-or head votes.
+or head votes. There are no head votes from before the fork to miss, so the node
+counts as awake since genesis and is joined at the fork.
 
 ```python
 def upgrade_store_to_eip8453(pre: pq.Store) -> Store:
@@ -192,7 +210,6 @@ def upgrade_store_to_eip8453(pre: pq.Store) -> Store:
         genesis_time_ms=pre.genesis_time_ms,
         justified_checkpoint=finalized_checkpoint,
         finalized_checkpoint=finalized_checkpoint,
-        proposer_boost_root=Root(),
         blocks=dict(pre.blocks),
         block_states=dict(pre.block_states),
         payloads=dict(pre.payloads),
@@ -201,6 +218,7 @@ def upgrade_store_to_eip8453(pre: pq.Store) -> Store:
         # [Modified in PQ]
         # Removed `payload_inclusion_list_satisfaction`
         max_height=Height(1),
+        awake_since_ms=pre.genesis_time_ms,
         deep_since_ms=pre.time_ms,
         block_receipt_times={
             root: compute_time_at_slot_ms(pre.genesis_time_ms, block.slot)
@@ -282,6 +300,23 @@ def get_subtree(store: Store, subtree_root: ForkChoiceNode) -> Sequence[ForkChoi
     return subtree
 ```
 
+### New `is_joined`
+
+*Note*: A node that restarts at the start of a slot is joined from the next
+slot, and a node that restarts during a slot is joined from the second slot
+after it. A node that is not joined still computes its head with `get_head`.
+
+```python
+def is_joined(store: Store) -> bool:
+    """
+    Return ``True`` if the node has been awake, with no restart, since the
+    start of the previous slot.
+    """
+    previous_slot = saturating_sub(get_current_slot(store), 1)
+    previous_slot_start_ms = compute_time_at_slot_ms(store.genesis_time_ms, previous_slot)
+    return store.awake_since_ms <= previous_slot_start_ms
+```
+
 ### Modified `get_parent_payload_status`
 
 ```python
@@ -305,6 +340,43 @@ def is_parent_node_full(
     block: BeaconBlock | pq.BeaconBlock,
 ) -> bool:
     return get_parent_payload_status(store, block) == PAYLOAD_STATUS_FULL
+```
+
+### Modified `should_extend_payload`
+
+*Note*: EIP8453 has no proposer boost. When the payload timeliness committee
+does not support a payload, voters instead defer to the proposals of the current
+slot that build on its block. They then agree with a proposer that followed
+`should_build_on_full`, whether or not they hold the payload themselves.
+
+*TODO*: Harden this interim rule. A proposer that equivocates, with one block on
+the full parent and one on the empty parent, makes every voter that sees both
+drop the payload. The votes of the payload timeliness committee are also outside
+the view merge. Voters do not freeze them and a proposal does not declare them,
+so committee votes that reach the voters but not the proposer can turn the
+voters against an honest proposal. The
+[ePBS composition of the Lean reference](https://github.com/ethlabs-org/verified-consensus/blob/b8fc8b8977804412536126a0e3a4bd9beed76247/specs/epbs-goldilocks/tex/spec.tex)
+freezes and declares these votes like head votes, and decides the payload by
+their merged tally.
+
+```python
+def should_extend_payload(store: Store, root: Root) -> bool:
+    assert store.blocks[root].slot + 1 == get_current_slot(store)
+    if not is_payload_verified(store, root):
+        return False
+    payload_is_timely = payload_timeliness(store, root, timely=True)
+    payload_data_is_available = payload_data_availability(store, root, available=True)
+    if payload_is_timely and payload_data_is_available:
+        return True
+    # [Modified in EIP8453]
+    # Extend the payload unless a proposal of the current slot builds on the
+    # empty parent
+    current_slot = get_current_slot(store)
+    for block in store.blocks.values():
+        if block.slot == current_slot and block.parent_root == root:
+            if not is_parent_node_full(store, block):
+                return False
+    return True
 ```
 
 ### New `get_upgraded_state`
@@ -379,6 +451,33 @@ def record_payload_receipt_time(store: Store, root: Root) -> None:
         store.payload_receipt_times[root] = store.time_ms
 ```
 
+#### New `restart_available_chain`
+
+*Note*: The blocks and payloads that the node holds count as received at the
+restart, so none of them is a deep FG source for `DEEP_FG_SOURCE_SLOTS` slots. A
+lock keeps its vote slot and its expiry slot. The node holds only the head votes
+it receives after the restart.
+
+```python
+def restart_available_chain(store: Store, time_ms: Uint64) -> None:
+    """
+    Reset the available chain of a node that joins or restarts at ``time_ms``,
+    keeping its locks and its latest confirmation.
+    """
+    store.awake_since_ms = time_ms
+    store.deep_since_ms = time_ms
+    for root in store.blocks:
+        store.block_receipt_times[root] = time_ms
+    for root in store.payloads:
+        store.payload_receipt_times[root] = time_ms
+    store.saved_confirmations = {}
+    store.head_vote_messages = {}
+    store.head_vote_message_receipt_times = {}
+    store.validated_head_votes = {}
+    store.prepared_head_vote = None
+    store.pending_head_votes = []
+```
+
 ## Handlers
 
 ### Modified `on_tick`
@@ -393,7 +492,9 @@ catching up from an old anchor: it must not call this handler for those
 historical duty timestamps. Within the current slot, the first physical tick at
 or after a deadline dispatches that duty with its scheduled timestamp. Callers
 must not dispatch the same scheduled timestamp more than once. Queued early
-votes carry their authenticated data into the slot and are weighed at use.
+votes carry their authenticated data into the slot and are weighed at use. A
+node that is not joined keeps receiving head votes, but prepares no head vote
+and runs no confirmation.
 
 ```python
 def on_tick(store: Store, time_ms: Uint64) -> None:
@@ -434,7 +535,7 @@ def on_tick(store: Store, time_ms: Uint64) -> None:
     if time_into_slot_ms == get_head_vote_due_ms():
         get_ac_vote_head(store)
 
-    if slot > GENESIS_SLOT and time_into_slot_ms == get_support_cutoff_ms():
+    if slot > GENESIS_SLOT and time_into_slot_ms == get_support_cutoff_ms() and is_joined(store):
         update_confirmation(store, slot - 1)
 ```
 
