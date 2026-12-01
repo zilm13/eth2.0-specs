@@ -41,17 +41,15 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
         return {
             "AGGREGATE_DUE_BPS_PQ",
             "AGGREGATION_CUTOFF_BPS",
-            "AGGREGATOR_DELAY_BPS",
+            "ATTESTATION_DUE_BPS_GLOAS",
             "X_MAX_COMMITTEE_COUNT_PER_SLOT",
         }
 
     @classmethod
     def deprecate_containers(cls) -> set[str]:
         return {
-            "AggregateAndProof",
             "CommitteeBits",
             "LatestMessage",
-            "SignedAggregateAndProof",
         }
 
     @classmethod
@@ -65,7 +63,6 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "compute_committee_weight_between_slots",
             "compute_empty_slot_support_discount",
             "compute_honest_ffg_support_for_current_target",
-            "compute_on_chain_aggregate",
             "compute_pending_deposits",
             "compute_proposer_score",
             "compute_pulled_up_tip",
@@ -74,10 +71,6 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "filter_node_tree",
             "find_latest_confirmed_descendant",
             "get_adversarial_weight",
-            "get_aggregate_and_proof",
-            "get_aggregate_and_proof_signature",
-            "get_aggregate_due_ms",
-            "get_aggregation_cutoff_ms",
             "get_attestation_participation_flag_indices",
             "get_attestation_score",
             "get_beacon_committee",
@@ -104,6 +97,7 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "get_proposer_score",
             "get_pulled_up_head_state",
             "get_restart_resilient_confirmed_root",
+            "get_safe_execution_block_hash",
             "get_slot_committee",
             "get_support_discount",
             "get_supported_node",
@@ -111,7 +105,6 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "get_validator_pq_registrations",
             "get_voting_source",
             "get_weight",
-            "is_aggregator",
             "is_attestation_same_slot",
             "is_confirmed_chain_safe",
             "is_ffg_competitive",
@@ -132,7 +125,6 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "process_rewards_and_penalties",
             "record_block_timeliness",
             "should_apply_proposer_boost",
-            "should_broadcast_aggregate",
             "store_target_checkpoint_state",
             "update_checkpoints",
             "update_fast_confirmation_variables",
@@ -141,10 +133,8 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "update_unrealized_checkpoints",
             "upgrade_to_heze",
             "upgrade_to_pq",
-            "validate_attester_slashing_gossip",
             "validate_beacon_aggregate_and_proof_gossip",
             "validate_beacon_attestation_gossip",
-            "validate_execution_payload_envelope_gossip",
             "validate_inclusion_list_gossip",
             "validate_on_attestation",
             "validate_target_epoch_against_current_time",

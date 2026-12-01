@@ -37,6 +37,8 @@
   - [Rewards](#rewards)
   - [Inactivity leak](#inactivity-leak)
   - [Max operations per block](#max-operations-per-block)
+- [Configs](#configs)
+  - [Incentivization](#incentivization)
 - [Containers](#containers)
   - [New `HeadVoteDeclaration`](#new-headvotedeclaration)
   - [Modified containers](#modified-containers)
@@ -56,12 +58,16 @@
     - [`HeadVote`](#headvote)
     - [`HeadVoteMessage`](#headvotemessage)
 - [Helpers](#helpers)
+  - [Crypto](#crypto)
+    - [Modified `stark_merge_proofs`](#modified-stark_merge_proofs)
+    - [Modified `stark_verify_aggregates`](#modified-stark_verify_aggregates)
   - [Misc](#misc-1)
     - [Modified `compute_xmss_attestation_leaf_index`](#modified-compute_xmss_attestation_leaf_index)
     - [New `compute_round_at_slot`](#new-compute_round_at_slot)
     - [New `compute_start_slot_at_round`](#new-compute_start_slot_at_round)
     - [New `compute_attestation_committee_slot`](#new-compute_attestation_committee_slot)
     - [Modified `compute_aggregation_committee`](#modified-compute_aggregation_committee)
+    - [New `compute_head_vote_aggregation_committee`](#new-compute_head_vote_aggregation_committee)
     - [Modified `compute_aggregation_committees`](#modified-compute_aggregation_committees)
     - [Modified `compute_ptc`](#modified-compute_ptc)
     - [New `compute_ac_snapshot_seat_indices`](#new-compute_ac_snapshot_seat_indices)
@@ -84,6 +90,7 @@
     - [New `is_valid_aggregation_bits`](#new-is_valid_aggregation_bits)
   - [Beacon state accessors](#beacon-state-accessors)
     - [Modified `get_aggregation_committee`](#modified-get_aggregation_committee)
+    - [New `get_head_vote_aggregation_committee`](#new-get_head_vote_aggregation_committee)
     - [Modified `get_attesting_indices`](#modified-get_attesting_indices)
     - [Modified `get_indexed_attestation`](#modified-get_indexed_attestation)
     - [Modified `get_attestation_statements`](#modified-get_attestation_statements)
@@ -196,14 +203,20 @@ finality pair for the latest justification pending at the start of the voting
 slot, the same reward weights apply separately to that pair.
 
 The payments to the attester and the including proposer decay with each slot of
-delay and reach zero after `FG_REWARD_WINDOW` slots. At the end of the first
-inclusion slot, the attester and the proposer assigned to that slot each pay a
-fixed penalty per duty. A prompt target vote or finality pair pays each party
-twice its penalty, so a missed duty costs as much as a prompt one earns. Before
-deductions, a timeout pays each party half as much as a target vote included at
-the same delay. A prompt timeout therefore covers each party's height vote
-penalty. A later proposer can still include the vote for payment even if the
-height advances or the checkpoint finalizes.
+delay and reach zero after `FG_REWARD_WINDOW` slots. A later proposer can still
+include the vote for payment even if the height advances or the checkpoint
+finalizes.
+
+A network can also charge for missed duties. At the end of the first inclusion
+slot, the attester and the proposer assigned to that slot each pay a fixed
+penalty per duty, of `FG_ATTESTER_PENALTY_WEIGHT / WEIGHT_DENOMINATOR` and
+`FG_PROPOSER_PENALTY_WEIGHT / WEIGHT_DENOMINATOR` of the base reward. Before
+deductions, a target vote or finality pair then pays each party its reward
+weight on top of its penalty weight, and a timeout pays each party its penalty
+weight only, both at the decay of their delay. A prompt vote therefore still
+earns its reward weight net, and a prompt timeout covers each party's penalty
+and earns zero net. With both penalty weights at zero, no duty is charged and a
+timeout earns nothing.
 
 The chain updates the validator's inactivity score once per assigned height
 vote, when its 16-slot window ends. A target vote or timeout for the assigned
@@ -223,14 +236,23 @@ attestation statements followed by head vote statements. Head vote declarations
 and their support bits add no statements to the proof. Fork choice accepts a
 declaration only if it holds the signed vote.
 
-*TODO*: Specify how the signatures of head votes are proven. For now, the
-block's `proof` covers them together with the attestations.
+A proof is a leanVM aggregate. It proves a set of claims, one for each public
+key of each of its statements: that the key signed the statement's message. The
+order and repetition of claims do not matter, and a proof of no claims is empty.
+leanVM does not prove the leaf at which a signature was made, so the leaf index
+of a statement is checked only where a single signature is verified, as on
+gossip. A proof verifies only on nodes that run the leanVM protocol version it
+was made with. Its size depends little on the number of claims, and stays well
+within `MAX_STARK_PROOF_SIZE`.
 
-*TODO*: Specify how `AttestationProof` fits attestations aggregated over
-multiple slots. For now, an aggregate covers one round, since its signers must
-share an XMSS leaf, and its statements are per attestation committee.
+An aggregate of FG attestations covers one round, and its statements are per
+attestation committee. Attestations with the same data that were signed in
+different rounds are in different aggregates.
 
-*TODO*: Specify aggregator selection for head votes.
+Each attestation committee has an aggregation committee, as in PQ. Each slot
+also has a head vote aggregation committee, sampled by effective balance from
+the active validators. A head vote aggregate serves block inclusion only, since
+fork choice counts the signed head votes themselves.
 
 ## Types
 
@@ -427,10 +449,11 @@ reward rounds to zero.
 
 For each head vote, the attester and proposer have equal reward weights. For the
 finality gadget, the table gives the net reward for a target vote or finality
-pair included at the first opportunity and the penalty for a missed duty, before
-rounding. A timeout included at the first opportunity earns zero net. With
-target votes and both duties filled, the head, progress and finality weights sum
-to `4 + 4 + 2 * (24 + 3) = 62`. PQ has no sync committee duties.
+pair included at the first opportunity, before rounding. A timeout included at
+the first opportunity earns zero net. The penalty for a missed duty is a
+[config](#incentivization). With target votes and both duties filled, the head,
+progress and finality weights sum to `4 + 4 + 2 * (24 + 3) = 62`. PQ has no sync
+committee duties.
 
 ### Domains
 
@@ -439,6 +462,7 @@ to `4 + 4 + 2 * (24 + 3) = 62`. PQ has no sync committee duties.
 | `DOMAIN_HEAD_VOTE`           | `DomainType("0x12000000")` |
 | `DOMAIN_HEAD_VOTE_COMMITTEE` | `DomainType("0x13000000")` |
 | `DOMAIN_FINALITY_ATTESTER`   | `DomainType("0x14000000")` |
+| `DOMAIN_HEAD_VOTE_AGGREGATE` | `DomainType("0x15000000")` |
 
 ### Misc
 
@@ -450,9 +474,10 @@ to `4 + 4 + 2 * (24 + 3) = 62`. PQ has no sync committee duties.
 
 ### XMSS leaf offsets
 
-| Name                    | Value       |
-| ----------------------- | ----------- |
-| `LEAF_OFFSET_HEAD_VOTE` | `Uint64(5)` |
+| Name                              | Value       |
+| --------------------------------- | ----------- |
+| `LEAF_OFFSET_HEAD_VOTE`           | `Uint64(5)` |
+| `LEAF_OFFSET_HEAD_VOTE_AGGREGATE` | `Uint64(6)` |
 
 ## Presets
 
@@ -552,6 +577,20 @@ adversarial votes.
 | Name             | Value                |
 | ---------------- | -------------------- |
 | `MAX_HEAD_VOTES` | `Uint64(2**3)` (= 8) |
+
+## Configs
+
+### Incentivization
+
+| Name                         | Value       |
+| ---------------------------- | ----------- |
+| `FG_ATTESTER_PENALTY_WEIGHT` | `Uint64(0)` |
+| `FG_PROPOSER_PENALTY_WEIGHT` | `Uint64(0)` |
+
+*Note*: With these values a network pays rewards only: a missed FG duty earns
+nothing and costs nothing. A network that sets them to `FG_ATTESTER_WEIGHT` and
+`FG_PROPOSER_WEIGHT` charges a missed duty as much as a prompt one earns.
+`FG_PROPOSER_PENALTY_WEIGHT` must be zero if `FG_ATTESTER_PENALTY_WEIGHT` is.
 
 ## Containers
 
@@ -740,7 +779,8 @@ class BeaconState(ProgressiveContainer):
 
 *Note*: `epoch` selects the signature domain and `round` the XMSS leaf, so that
 slashing evidence can be verified in any later state. Both are outside the
-signed data, and a wrong value makes the proof invalid.
+signed data. A wrong `epoch` makes the proof invalid. A wrong `round` does not,
+since a proof does not show the leaf at which a signature was made.
 
 ```python
 class IndexedAttestation(ProgressiveContainer):
@@ -852,6 +892,46 @@ class HeadVoteMessage(Container):
 
 ## Helpers
 
+### Crypto
+
+#### Modified `stark_merge_proofs`
+
+*Note*: A leanVM proof does not carry its claims, so each proof is merged
+together with the statements it proves. leanVM merges at most 16 proofs at a
+time, so a longer list is folded in several rounds.
+
+```python
+def stark_merge_proofs(
+    proofs: Sequence[AttestationProof],
+    # [New in EIP8453]
+    statements: Sequence[Sequence[XMSSAggregateStatement]],
+) -> AttestationProof:
+    """
+    Return one proof of the concatenation, in order, of the lists of
+    ``statements``, each of which is proven by the proof at its position in
+    ``proofs``.
+    """
+    return AttestationProof(data=stark.MergeProofs(proofs, statements))
+```
+
+#### Modified `stark_verify_aggregates`
+
+*Note*: The function body is unchanged, but a proof no longer shows the leaf at
+which a signature was made.
+
+```python
+def stark_verify_aggregates(
+    statements: Sequence[XMSSAggregateStatement],
+    proof: AttestationProof,
+) -> bool:
+    """
+    Return ``True`` only if ``proof`` proves, for each of ``statements`` and
+    each of its public keys, a signature of ``statement.message`` by that key.
+    The signature is not proven to be at ``statement.leaf_index``.
+    """
+    return stark.VerifyAggregates(statements, proof)
+```
+
 ### Misc
 
 #### Modified `compute_xmss_attestation_leaf_index`
@@ -919,6 +999,12 @@ def compute_attestation_committee_slot(round: Round, index: CommitteeIndex) -> S
 
 #### Modified `compute_aggregation_committee`
 
+*Note*: An attestation committee is in validator index order, which never
+changes, and also holds validators that are not active. The aggregators are
+sampled from its active members only, and the candidates are shuffled first.
+Sampled in committee order, the aggregators would nearly always be among the
+first members of the committee.
+
 ```python
 def compute_aggregation_committee(
     state: BeaconState,
@@ -927,13 +1013,18 @@ def compute_aggregation_committee(
 ) -> AggregationCommittee:
     """
     Return the aggregation committee of the attestation committee at ``slot`` for
-    ``index``, sampled by effective balance without duplicates.
+    ``index``, sampled by effective balance without duplicates from its active
+    members.
     """
     epoch = compute_epoch_at_slot(slot)
     seed = sha256(
         get_seed(state, epoch, DOMAIN_SELECTION_PROOF) + uint_to_bytes(slot) + uint_to_bytes(index)
     )
-    candidates = list(get_attestation_committee(state, epoch, index))
+    candidates = [
+        validator_index
+        for validator_index in get_attestation_committee(state, epoch, index)
+        if is_active_validator(state.validators[validator_index], epoch)
+    ]
     aggregators: list[ValidatorIndex] = []
     while len(aggregators) < AGGREGATORS_PER_COMMITTEE and len(candidates) > 0:
         aggregator = compute_balance_weighted_selection(
@@ -941,7 +1032,36 @@ def compute_aggregation_committee(
             candidates,
             sha256(seed + uint_to_bytes(Uint64(len(aggregators)))),
             size=Uint64(1),
-            shuffle_indices=False,
+            shuffle_indices=True,
+        )[0]
+        aggregators.append(aggregator)
+        candidates = [candidate for candidate in candidates if candidate != aggregator]
+    return AggregationCommittee(data=aggregators)
+```
+
+#### New `compute_head_vote_aggregation_committee`
+
+*Note*: The head vote committee of a slot is secret until its members vote, so
+its aggregators are sampled from all active validators instead. An aggregator
+need not be a head voter.
+
+```python
+def compute_head_vote_aggregation_committee(state: BeaconState, slot: Slot) -> AggregationCommittee:
+    """
+    Return the head vote aggregation committee of ``slot``, sampled by effective
+    balance without duplicates from the validators active in its epoch.
+    """
+    epoch = compute_epoch_at_slot(slot)
+    seed = sha256(get_seed(state, epoch, DOMAIN_HEAD_VOTE_AGGREGATE) + uint_to_bytes(slot))
+    candidates = list(get_active_validator_indices(state, epoch))
+    aggregators: list[ValidatorIndex] = []
+    while len(aggregators) < AGGREGATORS_PER_COMMITTEE and len(candidates) > 0:
+        aggregator = compute_balance_weighted_selection(
+            state,
+            candidates,
+            sha256(seed + uint_to_bytes(Uint64(len(aggregators)))),
+            size=Uint64(1),
+            shuffle_indices=True,
         )[0]
         aggregators.append(aggregator)
         candidates = [candidate for candidate in candidates if candidate != aggregator]
@@ -951,7 +1071,8 @@ def compute_aggregation_committee(
 #### Modified `compute_aggregation_committees`
 
 The window stores one entry per attestation committee scheduled for the slot, in
-committee index order. Each slot is assigned one contiguous block of indices.
+committee index order, followed by the head vote aggregation committee of the
+slot. Each slot is assigned one contiguous block of indices.
 
 ```python
 def compute_aggregation_committees(state: BeaconState, slot: Slot) -> AggregationCommittees:
@@ -959,12 +1080,12 @@ def compute_aggregation_committees(state: BeaconState, slot: Slot) -> Aggregatio
     committees_per_slot = ATTESTATION_COMMITTEES_PER_ROUND // Uint64(SLOTS_PER_ROUND)
     for start in range(0, ATTESTATION_COMMITTEES_PER_ROUND, committees_per_slot):
         if compute_attestation_committee_slot(round, CommitteeIndex(start)) == slot:
-            return AggregationCommittees(
-                data=[
-                    compute_aggregation_committee(state, slot, CommitteeIndex(index))
-                    for index in range(start, start + committees_per_slot)
-                ]
-            )
+            committees = [
+                compute_aggregation_committee(state, slot, CommitteeIndex(index))
+                for index in range(start, start + committees_per_slot)
+            ]
+            committees.append(compute_head_vote_aggregation_committee(state, slot))
+            return AggregationCommittees(data=committees)
     raise AssertionError("No attestation committees assigned to slot")
 ```
 
@@ -1370,6 +1491,25 @@ def get_aggregation_committee(
     return state.aggregation_committee_window[offset + slot % SLOTS_PER_EPOCH][position]
 ```
 
+#### New `get_head_vote_aggregation_committee`
+
+```python
+def get_head_vote_aggregation_committee(state: BeaconState, slot: Slot) -> AggregationCommittee:
+    """
+    Return the head vote aggregation committee of ``slot``, the entry after
+    those of the attestation committees of the slot.
+    """
+    position = ATTESTATION_COMMITTEES_PER_ROUND // Uint64(SLOTS_PER_ROUND)
+    epoch = compute_epoch_at_slot(slot)
+    state_epoch = get_current_epoch(state)
+    if epoch < state_epoch:
+        assert epoch + 1 == state_epoch
+        return state.aggregation_committee_window[slot % SLOTS_PER_EPOCH][position]
+    assert epoch <= state_epoch + MIN_SEED_LOOKAHEAD
+    offset = Uint64(epoch - state_epoch + 1) * SLOTS_PER_EPOCH
+    return state.aggregation_committee_window[offset + slot % SLOTS_PER_EPOCH][position]
+```
+
 #### Modified `get_attesting_indices`
 
 ```python
@@ -1411,9 +1551,6 @@ def get_indexed_attestation(
 
 Each attester signs at the XMSS leaf for the attestation's `round`.
 
-*TODO*: Revisit the statements once the aggregation of attestations over
-multiple slots is specified.
-
 ```python
 def get_attestation_statements(
     state: BeaconState,
@@ -1445,8 +1582,6 @@ def get_attestation_statements(
 ```
 
 #### New `get_head_vote_statement`
-
-*TODO*: Revisit once the proof of head vote signatures is specified.
 
 ```python
 def get_head_vote_statement(state: BeaconState, vote: HeadVote) -> XMSSAggregateStatement:
@@ -1757,7 +1892,9 @@ def get_round_base_reward_per_increment(state: BeaconState) -> Gwei:
 #### New `get_fg_rewards`
 
 Return the attester's and the including proposer's rewards before the fixed
-penalty. For a vote included `d >= 1` slots after its first inclusion slot, let
+penalty. A target vote or finality pair pays each party its reward weight on top
+of its penalty weight, and a timeout its penalty weight only. For a vote
+included `d >= 1` slots after its first inclusion slot, let
 `r = (7/8) * (23/24)**(d - 1)` and `x = (d - 1) / (FG_REWARD_WINDOW - 1)`. The
 attester retains `r` of its reward and the proposer `2**(-d) + x * r / 4`, both
 multiplied by the taper `(1 - x**3)**3`. A vote whose attester reward rounds to
@@ -1767,9 +1904,13 @@ zero earns neither payment.
 def get_fg_rewards(base_reward: Gwei, delay: Slot, timeout: bool = False) -> tuple[Gwei, Gwei]:
     if delay >= FG_REWARD_WINDOW:
         return Gwei(0), Gwei(0)
-    gross = Uint256(base_reward) * (1 if timeout else 2)
-    attester = gross * Uint256(FG_ATTESTER_WEIGHT)
-    proposer = gross * Uint256(FG_PROPOSER_WEIGHT)
+    attester_weight = FG_ATTESTER_PENALTY_WEIGHT
+    proposer_weight = FG_PROPOSER_PENALTY_WEIGHT
+    if not timeout:
+        attester_weight += FG_ATTESTER_WEIGHT
+        proposer_weight += FG_PROPOSER_WEIGHT
+    attester = Uint256(base_reward) * Uint256(attester_weight)
+    proposer = Uint256(base_reward) * Uint256(proposer_weight)
     denominator = Uint256(WEIGHT_DENOMINATOR)
     if delay > 0:
         elapsed = Uint256(delay - 1)
@@ -1941,7 +2082,8 @@ def process_slot(state: BeaconState) -> None:
 #### New `settle_fg_slot`
 
 A missed block still charges the slot's proposer and pays the attesters whose
-votes carried forward.
+votes carried forward. The penalty of each party is its payment for a prompt
+timeout, which is zero when its penalty weight is.
 
 ```python
 def settle_fg_slot(state: BeaconState) -> None:
@@ -1964,13 +2106,13 @@ def settle_fg_slot(state: BeaconState) -> None:
         if attester_gross == 0:
             continue
         # A prompt timeout covers each party's penalty.
-        attester_half, proposer_half = get_fg_rewards(base, Slot(0), timeout=True)
+        attester_timeout, proposer_timeout = get_fg_rewards(base, Slot(0), timeout=True)
         flags = row.flags[pos]
         paid = int(has_flag(flags, PROGRESS_FLAG_INDEX)) + int(has_flag(flags, FINALITY_FLAG_INDEX))
         timeouts = int(has_flag(flags, TIMEOUT_REWARD_FLAG_INDEX))
         full = paid - timeouts
-        earned = attester_gross * full + attester_half * timeouts
-        penalty = attester_half * component_count
+        earned = attester_gross * full + attester_timeout * timeouts
+        penalty = attester_timeout * component_count
         if index == proposer:
             proposer_earned += earned
             proposer_penalty += penalty
@@ -1978,8 +2120,8 @@ def settle_fg_slot(state: BeaconState) -> None:
             increase_balance(state, index, earned)
             decrease_balance(state, index, penalty)
         if produced:
-            proposer_earned += proposer_gross * full + proposer_half * timeouts
-        proposer_penalty += proposer_half * component_count
+            proposer_earned += proposer_gross * full + proposer_timeout * timeouts
+        proposer_penalty += proposer_timeout * component_count
     increase_balance(state, proposer, proposer_earned)
     decrease_balance(state, proposer, proposer_penalty)
 ```
@@ -2046,9 +2188,9 @@ def process_inactivity_updates(state: BeaconState) -> None:
 vote once its inclusion window closes. Its weight falls with the square of its
 score. The table below shows the weight of a validator that was fully active and
 then stays offline. Weights are shown as a percentage of full weight. The
-inactivity score itself affects voting weight. Ordinary missed-duty deductions
-also apply. When the weight reaches zero, the validator is force-exited and
-keeps its stake.
+inactivity score itself affects voting weight. The penalties for missed duties
+also apply, on a network that charges them. When the weight reaches zero, the
+validator is force-exited and keeps its stake.
 
 | Rounds offline | Inactivity score | Voting weight |
 | -------------: | ---------------: | ------------: |
@@ -2309,8 +2451,8 @@ a duty in the reward window. A duty accepts committee epochs from the finalized
 epoch recorded at its assignment. Clients can check for a matching duty before
 looking up the committees.
 
-A timeout earns the lower progress reward. A finality pair in the same
-attestation still earns its full reward at that delay.
+A timeout earns the progress reward at the timeout rate. A finality pair in the
+same attestation still earns its full reward at that delay.
 
 ```python
 def process_attestation(state: BeaconState, attestation: Attestation) -> None:
