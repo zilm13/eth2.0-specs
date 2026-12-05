@@ -42,6 +42,7 @@ def get_upgraded_state(state: pq.BeaconState | BeaconState) -> BeaconState:
             "AGGREGATE_DUE_BPS_PQ",
             "AGGREGATION_CUTOFF_BPS",
             "ATTESTATION_DUE_BPS_GLOAS",
+            "X_COMMITTEE_COUNTS",
             "X_MAX_COMMITTEE_COUNT_PER_SLOT",
         }
 

@@ -770,9 +770,8 @@ def validate_head_vote_aggregate_gossip(
     # [REJECT] The aggregator signature is valid
     domain = get_domain(head_state, DOMAIN_HEAD_VOTE_AGGREGATE, epoch)
     signing_root = compute_signing_root(aggregate_and_proof, domain)
-    leaf_index = compute_xmss_leaf_index(data.slot, LEAF_OFFSET_HEAD_VOTE_AGGREGATE)
     pubkey = head_state.validators[aggregator_index].pubkey
-    if not xmss_verify(pubkey, leaf_index, signing_root, signed_aggregate_and_proof.signature):
+    if not xmss_verify(pubkey, signing_root, signed_aggregate_and_proof.signature):
         raise GossipReject("invalid aggregator signature")
 
     # [REJECT] The aggregate proof is valid
@@ -898,9 +897,8 @@ def validate_attestation_aggregate_gossip(
     # [REJECT] The aggregator signature is valid
     domain = get_domain(state, DOMAIN_AGGREGATE_AND_PROOF, slot_epoch)
     signing_root = compute_signing_root(aggregate_and_proof, domain)
-    leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)
     pubkey = state.validators[aggregator_index].pubkey
-    if not xmss_verify(pubkey, leaf_index, signing_root, signed_aggregate_and_proof.signature):
+    if not xmss_verify(pubkey, signing_root, signed_aggregate_and_proof.signature):
         raise GossipReject("invalid aggregator signature")
 
     # [REJECT] The aggregate proof is valid
@@ -1399,6 +1397,13 @@ pending justification of the head state, or if it votes for the target of its
 duty, whose reward it can still earn. It uses its own seen key, one per
 validator and previous target, so it does not take the round of the validator's
 attestation for the current target.
+
+*Note*: `round` is not signed, and verification accepts a signature at any leaf,
+so an attestation is not tied to the round it names. An earlier attestation of a
+validator for the current target can be propagated again under a later round,
+where it takes the place of the validator's attestation of that round. Both
+carry the validator's vote for that target, which the chain counts regardless of
+the round in which it was signed.
 
 There are `ATTESTATION_SUBNET_COUNT_PQ` attestation subnets. `Attnets` keeps its
 length of `ATTESTATION_SUBNET_COUNT` bits, so `MetaData` and the `attnets` ENR

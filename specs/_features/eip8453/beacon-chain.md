@@ -59,7 +59,6 @@
 - [Helpers](#helpers)
   - [Crypto](#crypto)
     - [Modified `stark_merge_proofs`](#modified-stark_merge_proofs)
-    - [Modified `stark_verify_aggregates`](#modified-stark_verify_aggregates)
   - [Misc](#misc-1)
     - [New `compute_round_at_slot`](#new-compute_round_at_slot)
     - [New `compute_start_slot_at_round`](#new-compute_start_slot_at_round)
@@ -235,11 +234,9 @@ the proof. Fork choice accepts a declaration only if it holds the signed vote.
 A proof is a leanVM aggregate. It proves a set of claims, one for each public
 key of each of its statements: that the key signed the statement's message. The
 order and repetition of claims do not matter, and a proof of no claims is empty.
-leanVM does not prove the leaf at which a signature was made, so the leaf index
-of a statement is checked only where a single signature is verified, as on
-gossip. A proof verifies only on nodes that run the leanVM protocol version it
-was made with. Its size depends little on the number of claims, and stays well
-within `MAX_STARK_PROOF_SIZE`.
+A proof verifies only on nodes that run the leanVM protocol version it was made
+with. Its size depends little on the number of claims, and stays well within
+`MAX_STARK_PROOF_SIZE`.
 
 An aggregate of FG attestations covers one round, and its statements are per
 attestation committee. Attestations with the same data that were signed in
@@ -897,24 +894,6 @@ def stark_merge_proofs(
     return AttestationProof(data=stark.MergeProofs(proofs, statements))
 ```
 
-#### Modified `stark_verify_aggregates`
-
-*Note*: The function body is unchanged, but a proof no longer shows the leaf at
-which a signature was made.
-
-```python
-def stark_verify_aggregates(
-    statements: Sequence[XMSSAggregateStatement],
-    proof: AttestationProof,
-) -> bool:
-    """
-    Return ``True`` only if ``proof`` proves, for each of ``statements`` and
-    each of its public keys, a signature of ``statement.message`` by that key.
-    The signature is not proven to be at ``statement.leaf_index``.
-    """
-    return stark.VerifyAggregates(statements, proof)
-```
-
 ### Misc
 
 #### New `compute_round_at_slot`
@@ -1516,7 +1495,6 @@ def get_indexed_attestation(
 ```
 
 #### Modified `get_attestation_statements`
-
 
 ```python
 def get_attestation_statements(
@@ -2299,8 +2277,7 @@ def process_pending_deposits(state: BeaconState) -> None:
             is_validator_exited = validator.exit_epoch < FAR_FUTURE_EPOCH
             is_validator_withdrawn = validator.withdrawable_epoch < next_epoch
 
-        # [Modified in PQ]
-        if is_validator_withdrawn or is_legacy_pubkey(deposit.pubkey):
+        if is_validator_withdrawn:
             # Deposited balance will never become active. Increase balance but do not consume churn
             apply_pending_deposit(state, deposit)
         elif is_validator_exited:

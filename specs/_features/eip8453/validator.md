@@ -7,6 +7,7 @@
 - [Introduction](#introduction)
 - [Constants](#constants)
   - [Misc](#misc)
+  - [XMSS leaf offsets](#xmss-leaf-offsets)
 - [Configs](#configs)
   - [Time parameters](#time-parameters)
 - [Containers](#containers)
@@ -14,6 +15,7 @@
     - [`HeadVoteAggregateAndProof`](#headvoteaggregateandproof)
     - [`SignedHeadVoteAggregateAndProof`](#signedheadvoteaggregateandproof)
 - [Helpers](#helpers)
+  - [Modified `compute_xmss_attestation_leaf_index`](#modified-compute_xmss_attestation_leaf_index)
   - [Modified `get_attestation_due_ms`](#modified-get_attestation_due_ms)
   - [Modified `get_aggregation_cutoff_ms`](#modified-get_aggregation_cutoff_ms)
   - [Modified `get_aggregate_due_ms`](#modified-get_aggregate_due_ms)
@@ -98,6 +100,13 @@ fork-choice interfaces they use are defined in the
 | `get_payload_attestation_due_ms()`         | Payload attestations                             |
 | `get_aggregate_due_ms(position)`           | Aggregates of FG attestations                    |
 
+### XMSS leaf offsets
+
+| Name                              | Value       |
+| --------------------------------- | ----------- |
+| `LEAF_OFFSET_HEAD_VOTE`           | `Uint64(5)` |
+| `LEAF_OFFSET_HEAD_VOTE_AGGREGATE` | `Uint64(6)` |
+
 ## Configs
 
 ### Time parameters
@@ -141,6 +150,19 @@ class SignedHeadVoteAggregateAndProof(Container):
 ```
 
 ## Helpers
+
+### Modified `compute_xmss_attestation_leaf_index`
+
+Each validator uses one attestation leaf per round and attests in its
+committee's slot.
+
+```python
+def compute_xmss_attestation_leaf_index(round: Round) -> Uint64:
+    """
+    Return the XMSS leaf at which an attestation is signed in ``round``.
+    """
+    return Uint64(XMSS_RESERVED_LEAVES + round)
+```
 
 ### Modified `get_attestation_due_ms`
 
@@ -440,8 +462,8 @@ pool, up to `MAX_ATTESTATIONS_PQ`. Each aggregate must satisfy the verification
 conditions in
 [`process_attestation`](./beacon-chain.md#modified-process_attestation),
 including its round and committee encoding. Attestations with the same data
-signed in different rounds are in different aggregates, since an aggregate holds
-the signatures of one round.
+signed in different rounds are in different aggregates, since an aggregate names
+one round.
 
 The proposer takes aggregates from the `attestation_aggregate`
 [topic](./p2p-interface.md#new-attestation_aggregate), at most one for each
