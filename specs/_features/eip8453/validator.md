@@ -7,7 +7,6 @@
 - [Introduction](#introduction)
 - [Constants](#constants)
   - [Misc](#misc)
-  - [XMSS leaf offsets](#xmss-leaf-offsets)
 - [Configs](#configs)
   - [Time parameters](#time-parameters)
 - [Containers](#containers)
@@ -15,7 +14,6 @@
     - [`HeadVoteAggregateAndProof`](#headvoteaggregateandproof)
     - [`SignedHeadVoteAggregateAndProof`](#signedheadvoteaggregateandproof)
 - [Helpers](#helpers)
-  - [Modified `compute_xmss_attestation_leaf_index`](#modified-compute_xmss_attestation_leaf_index)
   - [Modified `get_attestation_due_ms`](#modified-get_attestation_due_ms)
   - [Modified `get_aggregation_cutoff_ms`](#modified-get_aggregation_cutoff_ms)
   - [Modified `get_aggregate_due_ms`](#modified-get_aggregate_due_ms)
@@ -100,13 +98,6 @@ fork-choice interfaces they use are defined in the
 | `get_payload_attestation_due_ms()`         | Payload attestations                             |
 | `get_aggregate_due_ms(position)`           | Aggregates of FG attestations                    |
 
-### XMSS leaf offsets
-
-| Name                              | Value       |
-| --------------------------------- | ----------- |
-| `LEAF_OFFSET_HEAD_VOTE`           | `Uint64(5)` |
-| `LEAF_OFFSET_HEAD_VOTE_AGGREGATE` | `Uint64(6)` |
-
 ## Configs
 
 ### Time parameters
@@ -150,19 +141,6 @@ class SignedHeadVoteAggregateAndProof(Container):
 ```
 
 ## Helpers
-
-### Modified `compute_xmss_attestation_leaf_index`
-
-Each validator uses one attestation leaf per round and attests in its
-committee's slot.
-
-```python
-def compute_xmss_attestation_leaf_index(round: Round) -> Uint64:
-    """
-    Return the XMSS leaf at which an attestation is signed in ``round``.
-    """
-    return Uint64(XMSS_RESERVED_LEAVES + round)
-```
 
 ### Modified `get_attestation_due_ms`
 
@@ -625,8 +603,8 @@ rules below. It sends no new attestation if there is no FG source or if its
 signing history suppresses the vote.
 
 A validator that has no FG source at that time MAY attest later, until the next
-slot of its committee starts. Its attestation is then signed at the leaf of the
-same round, and can still be included in a later block.
+slot of its committee starts. Its attestation is then for the same round, and
+can still be included in a later block.
 
 #### Attestation data
 
@@ -698,8 +676,7 @@ does not hold it.
 *Note*: A vote is lost when the block that carried it leaves the chain and no
 node kept its aggregate. The chain then counts the validator as absent for that
 target, although its record holds the vote. Attestations with the same height
-pair are not slashable, and the repeated one is signed at the leaf of its own
-round. Casting a vote again is provisional. It departs from the
+pair are not slashable. Casting a vote again is provisional. It departs from the
 verified-consensus validator client, which casts each vote once.
 
 ```python
@@ -1054,11 +1031,11 @@ def get_head_vote_aggregate_and_proof_signature(
     state: BeaconState,
     aggregate_and_proof: HeadVoteAggregateAndProof,
     privkey: Bytes32,
+    leaf_index: Uint64,
 ) -> XMSSSignature:
     slot = aggregate_and_proof.aggregate.data.slot
     domain = get_domain(state, DOMAIN_HEAD_VOTE_AGGREGATE, compute_epoch_at_slot(slot))
     signing_root = compute_signing_root(aggregate_and_proof, domain)
-    leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_HEAD_VOTE_AGGREGATE)
     return xmss_sign(privkey, leaf_index, signing_root)
 ```
 
@@ -1102,12 +1079,12 @@ def get_aggregate_and_proof_signature(
     state: BeaconState,
     aggregate_and_proof: AggregateAndProof,
     privkey: Bytes32,
+    leaf_index: Uint64,
 ) -> XMSSSignature:
     # [Modified in EIP8453]
     slot = compute_network_aggregate_slot(aggregate_and_proof.aggregate)
     domain = get_domain(state, DOMAIN_AGGREGATE_AND_PROOF, compute_epoch_at_slot(slot))
     signing_root = compute_signing_root(aggregate_and_proof, domain)
-    leaf_index = compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)
     return xmss_sign(privkey, leaf_index, signing_root)
 ```
 
